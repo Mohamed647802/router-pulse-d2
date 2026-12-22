@@ -36,9 +36,23 @@ jobs:
       - name: Build Android Release APK
         run: flutter build apk --release
 
+      - name: Prepare named APK
+        run: cp build/app/outputs/flutter-apk/app-release.apk RouterPulse-D2.apk
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: RouterPulse-D2-Android-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: RouterPulse-D2.apk
           retention-days: 90
+
+      - name: Publish Direct Download GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete v1.0.0 --yes || true
+          git tag -f v1.0.0
+          git push -f origin v1.0.0
+          gh release create v1.0.0 RouterPulse-D2.apk \
+            --title "RouterPulse D2 v1.0.0 (Vodafone D2-220G1)" \
+            --notes "تطبيق التحكم الاحترافي براوتر Vodafone Greenpacket D2-220G1 (أندرويد APK جاهز للتثبيت المباشر)."
