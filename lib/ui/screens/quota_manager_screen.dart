@@ -193,6 +193,119 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
     return DateFormat('yyyy/MM/dd (EEE)').format(parsed);
   }
 
+  Future<void> _showEditDayDialog(String dateKey, double currentGb) async {
+    final ctrl = context.read<AppController>();
+    final ar = ctrl.isArabic;
+    final gbCtrl = TextEditingController(
+      text: currentGb == 0 ? '' : currentGb.toStringAsFixed(2),
+    );
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        title: Text(
+          ar ? 'تعديل استهلاك اليوم' : 'Edit Day Usage',
+          style: const TextStyle(fontWeight: FontWeight.w800),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              _formatDayLabel(dateKey),
+              style: const TextStyle(fontWeight: FontWeight.w700, color: AppTheme.cyanAccent),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: gbCtrl,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: ar ? 'الاستهلاك بالجيجابايت (GB)' : 'Usage (GB)',
+                prefixIcon: const Icon(Icons.data_usage_rounded),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, 'delete'),
+            child: Text(
+              ar ? 'حذف اليوم' : 'Delete Day',
+              style: const TextStyle(color: AppTheme.dangerRed),
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, 'cancel'),
+            child: Text(ar ? 'إلغاء' : 'Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dCtx, 'save'),
+            child: Text(ar ? 'حفظ' : 'Save'),
+          ),
+        ],
+      ),
+    );
+    final gbText = gbCtrl.text.trim();
+    gbCtrl.dispose();
+    if (!mounted) return;
+    if (result == 'save') {
+      final parsed = double.tryParse(gbText) ?? 0.0;
+      await ctrl.setManualDayUsage(dateKey, parsed);
+    } else if (result == 'delete') {
+      await ctrl.deleteDayUsage(dateKey);
+      setState(() => _selectedDayKeys.remove(dateKey));
+    }
+  }
+
+  Future<void> _showAddDayDialog() async {
+    final ctrl = context.read<AppController>();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: DateTime.now(),
+      firstDate: DateTime(2024),
+      lastDate: DateTime.now(),
+    );
+    if (picked == null || !mounted) return;
+    final key = QuotaConfig.dateKey(picked);
+    final existing = ctrl.quotaConfig.dailyUsageGb[key] ?? 0.0;
+    await _showEditDayDialog(key, existing);
+  }
+
+  Future<void> _confirmClearDailyHistory() async {
+    final ctrl = context.read<AppController>();
+    final ar = ctrl.isArabic;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        title: Text(ar ? 'تصفير السجل اليومي' : 'Clear Daily Usage Log'),
+        content: Text(
+          ar
+              ? 'سيتم مسح جميع قراءات الأيام المسجلة في التطبيق وبدء الحساب اليومي من الصفر انطلاقاً من قراءة عداد الراوتر الحالية. لن يتم تصفير عداد الراوتر نفسه.'
+              : 'This clears all daily history rows stored in the app and re-anchors today to the current router counter. The router hardware counter is not changed.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, false),
+            child: Text(ar ? 'إلغاء' : 'Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AppTheme.dangerRed),
+            onPressed: () => Navigator.pop(dCtx, true),
+            child: Text(ar ? 'تصفير السجل' : 'Clear Log'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      await ctrl.clearDailyUsageHistory();
+      setState(() {
+        _selectedDayKeys
+          ..clear()
+          ..add(QuotaConfig.dateKey(DateTime.now()));
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final ctrl = context.watch<AppController>();
@@ -257,9 +370,13 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      ar ? 'الدورة الحالية (حساب تلقائي)' : 'Active Billing Cycle',
-                      style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
+                    Flexible(
+                      child: Text(
+                        ar
+                            ? 'إجمالي استهلاك الدورة (عداد الراوتر التراكمي)'
+                            : 'Active Cycle (Router Cumulative Counter)',
+                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14.5),
+                      ),
                     ),
                     StatusPill(
                       label: '${pct.toStringAsFixed(1)}%',
@@ -558,7 +675,7 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
 
           // Day-by-Day Detailed Usage & Multi-Day / Start-Date Calculator
           SectionHeader(
-            title: ar ? 'حاسبة الاستهلاك التفصيلية يوم بيوم' : 'Day-by-Day Usage Calculator',
+            title: ar ? 'سجل استهلاك كل يوم على حدة (يوم بيوم)' : 'Day-by-Day Usage Log & Calculator',
           ),
           AppCard(
             child: Column(
@@ -580,7 +697,27 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                   selected: {_calcMode},
                   onSelectionChanged: (sel) => setState(() => _calcMode = sel.first),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: _showAddDayDialog,
+                      icon: const Icon(Icons.add_circle_outline_rounded, size: 16),
+                      label: Text(ar ? 'إضافة يوم' : 'Add Day'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _confirmClearDailyHistory,
+                      icon: const Icon(Icons.delete_sweep_outlined, size: 16, color: AppTheme.dangerRed),
+                      label: Text(
+                        ar ? 'تصفير السجل اليومي' : 'Clear Daily Log',
+                        style: const TextStyle(color: AppTheme.dangerRed),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
                 if (_calcMode == 0) ...[
                   Wrap(
                     spacing: 6,
@@ -652,12 +789,23 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                             : _formatDayLabel(entry.key),
                         style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
                       ),
-                      secondary: Text(
-                        Formatters.formatGb(entry.value),
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w900,
-                          color: AppTheme.cyanAccent,
-                        ),
+                      secondary: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            Formatters.formatGb(entry.value),
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w900,
+                              color: AppTheme.cyanAccent,
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.edit_outlined, size: 18),
+                            tooltip: ar ? 'تعديل استهلاك اليوم' : 'Edit Day',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () => _showEditDayDialog(entry.key, entry.value),
+                          ),
+                        ],
                       ),
                       onChanged: (v) {
                         setState(() {
@@ -755,21 +903,39 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                           _formatDayLabel(entry.key),
                           style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
                         ),
-                        trailing: Text(
-                          Formatters.formatGb(entry.value),
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w900,
-                            color: AppTheme.cyanAccent,
-                          ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              Formatters.formatGb(entry.value),
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w900,
+                                color: AppTheme.cyanAccent,
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.edit_outlined, size: 18),
+                              tooltip: ar ? 'تعديل استهلاك اليوم' : 'Edit Day',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: () => _showEditDayDialog(entry.key, entry.value),
+                            ),
+                          ],
                         ),
                       ),
                 ],
-                const SizedBox(height: 6),
-                Text(
-                  ar
-                      ? 'يُحسب الاستهلاك اليومي من الفارق الحقيقي لعداد WAN في الراوتر ويُحفظ محلياً في جهازك.'
-                      : 'Daily usage is computed from real router WAN byte deltas and persisted locally.',
-                  style: const TextStyle(fontSize: 11, color: Colors.grey),
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: AppTheme.infoBlue.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    ar
+                        ? 'ملاحظة: سوفتوير الراوتر يحفظ العداد التراكمي الإجمالي فقط ولا يعرض أرشيف الأيام السابقة؛ لذلك يسجّل التطبيق استهلاك كل يوم على حدة تلقائياً من الفارق الحقيقي للعداد بدءاً من اليوم دون تجميع إجمالي الشهر في يوم واحد. يمكنك تعديل أو إضافة أي يوم يدوياً.'
+                        : 'Note: The router only exposes a cumulative total counter, not past daily history. RouterPulse tracks each day separately from real counter deltas starting today without dumping the monthly total into one day. You can also add or edit any day manually.',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
                 ),
               ],
             ),
@@ -935,67 +1101,84 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                   ? 'رسم بياني للاستهلاك (آخر ${recent14.length} أيام)'
                   : 'Daily Usage Chart (Last ${recent14.length} Days)',
             ),
-            AppCard(
-              padding: const EdgeInsets.fromLTRB(12, 18, 12, 10),
-              child: SizedBox(
-                height: 180,
-                child: BarChart(
-                  BarChartData(
-                    borderData: FlBorderData(show: false),
-                    gridData: const FlGridData(show: false),
-                    titlesData: FlTitlesData(
-                      topTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                      rightTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                      leftTitles: AxisTitles(
-                        sideTitles: SideTitles(
-                          showTitles: true,
-                          reservedSize: 34,
-                          getTitlesWidget: (v, _) => Text(
-                            '${v.toStringAsFixed(0)}G',
-                            style: const TextStyle(fontSize: 10, color: Colors.grey),
+            Builder(
+              builder: (_) {
+                final maxVal = recent14.fold<double>(
+                  0.0,
+                  (m, e) => e.value > m ? e.value : m,
+                );
+                final chartMaxY =
+                    (maxVal <= 0 ? 1.0 : (maxVal * 1.2)).clamp(1.0, 2500.0);
+                return AppCard(
+                  padding: const EdgeInsets.fromLTRB(12, 18, 12, 10),
+                  child: SizedBox(
+                    height: 185,
+                    child: BarChart(
+                      BarChartData(
+                        maxY: chartMaxY,
+                        borderData: FlBorderData(show: false),
+                        gridData: const FlGridData(show: false),
+                        titlesData: FlTitlesData(
+                          topTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                          rightTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                          leftTitles: AxisTitles(
+                            sideTitles: SideTitles(
+                              showTitles: true,
+                              reservedSize: 42,
+                              getTitlesWidget: (v, _) => Text(
+                                v < 1
+                                    ? '${(v * 1024).toInt()}M'
+                                    : '${v.toStringAsFixed(v < 10 ? 1 : 0)}G',
+                                style: const TextStyle(fontSize: 10, color: Colors.grey),
+                              ),
+                            ),
+                          ),
+                          bottomTitles: AxisTitles(
+                            sideTitles: SideTitles(
+                              showTitles: true,
+                              getTitlesWidget: (v, _) {
+                                final idx = v.toInt();
+                                if (idx < 0 || idx >= recent14.length) return const SizedBox();
+                                if (recent14.length > 8 &&
+                                    idx % 2 != 0 &&
+                                    idx != recent14.length - 1) {
+                                  return const SizedBox();
+                                }
+                                final parts = recent14[idx].key.split('-');
+                                return Padding(
+                                  padding: const EdgeInsets.only(top: 6),
+                                  child: Text(
+                                    parts.length == 3
+                                        ? '${parts[2]}/${parts[1]}'
+                                        : recent14[idx].key,
+                                    style: const TextStyle(fontSize: 9.5, color: Colors.grey),
+                                  ),
+                                );
+                              },
+                            ),
                           ),
                         ),
-                      ),
-                      bottomTitles: AxisTitles(
-                        sideTitles: SideTitles(
-                          showTitles: true,
-                          getTitlesWidget: (v, _) {
-                            final idx = v.toInt();
-                            if (idx < 0 || idx >= recent14.length) return const SizedBox();
-                            if (recent14.length > 8 && idx % 2 != 0 && idx != recent14.length - 1) {
-                              return const SizedBox();
-                            }
-                            final parts = recent14[idx].key.split('-');
-                            return Padding(
-                              padding: const EdgeInsets.only(top: 6),
-                              child: Text(
-                                parts.length == 3 ? '${parts[2]}/${parts[1]}' : recent14[idx].key,
-                                style: const TextStyle(fontSize: 9.5, color: Colors.grey),
-                              ),
-                            );
-                          },
-                        ),
+                        barGroups: [
+                          for (var i = 0; i < recent14.length; i++)
+                            BarChartGroupData(
+                              x: i,
+                              barRods: [
+                                BarChartRodData(
+                                  toY: recent14[i].value.clamp(0.0, QuotaConfig.maxSaneDailyGb),
+                                  color: (_dailyLimitEnabled && recent14[i].value >= dailyCapVal)
+                                      ? AppTheme.dangerRed
+                                      : AppTheme.vodafoneCrimson,
+                                  width: recent14.length > 8 ? 10 : 18,
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                              ],
+                            ),
+                        ],
                       ),
                     ),
-                    barGroups: [
-                      for (var i = 0; i < recent14.length; i++)
-                        BarChartGroupData(
-                          x: i,
-                          barRods: [
-                            BarChartRodData(
-                              toY: recent14[i].value,
-                              color: (_dailyLimitEnabled && recent14[i].value >= dailyCapVal)
-                                  ? AppTheme.dangerRed
-                                  : AppTheme.vodafoneCrimson,
-                              width: recent14.length > 8 ? 10 : 18,
-                              borderRadius: BorderRadius.circular(5),
-                            ),
-                          ],
-                        ),
-                    ],
                   ),
-                ),
-              ),
+                );
+              },
             ),
             const SizedBox(height: 18),
           ],

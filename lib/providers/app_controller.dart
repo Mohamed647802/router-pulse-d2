@@ -103,6 +103,8 @@ class AppController extends ChangeNotifier {
   bool get isTelnetBridgeActive => _driver?.isTelnetBridgeActive ?? false;
 
   bool _isRefreshing = false;
+  int _userActionDepth = 0;
+  DateTime? _pausePollingUntil;
   MacFilterState _macFilterState = const MacFilterState();
   MacFilterState get macFilterState => _macFilterState;
   String? _dailyLimitAlertBanner;
@@ -114,12 +116,24 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<T> _runUserAction<T>(Future<T> Function() action) async {
+    _userActionDepth++;
+    try {
+      return await action();
+    } finally {
+      _pausePollingUntil = DateTime.now().add(const Duration(seconds: 2));
+      _userActionDepth = (_userActionDepth - 1).clamp(0, 99);
+    }
+  }
+
   final List<TrafficPoint> _trafficHistory = [];
   List<TrafficPoint> get trafficHistory => List.unmodifiable(_trafficHistory);
 
   // Local Persistent Features
   late QuotaConfig _quotaConfig;
-  QuotaConfig get quotaConfig => _quotaConfig;
+  QuotaConfig? _demoQuotaConfig;
+  QuotaConfig get quotaConfig =>
+      isDemoMode ? (_demoQuotaConfig ?? _quotaConfig) : _quotaConfig;
   Map<String, DeviceMetadata> _deviceMetadata = {};
   Map<String, DeviceMetadata> get deviceMetadata =>
       Map.unmodifiable(_deviceMetadata);
@@ -146,6 +160,22 @@ class AppController extends ChangeNotifier {
   Timer? _pollTimer;
   Timer? _keepAliveTimer;
 
+  bool _quotaChanged(QuotaConfig a, QuotaConfig b) {
+    if (a.totalPackageGb != b.totalPackageGb ||
+        a.dailyLimitGb != b.dailyLimitGb ||
+        a.dailyThrottleMbps != b.dailyThrottleMbps ||
+        a.baselineWanBytes != b.baselineWanBytes ||
+        a.manualOffsetGb != b.manualOffsetGb ||
+        a.lastTrackedWanBytes != b.lastTrackedWanBytes ||
+        a.dailyUsageGb.length != b.dailyUsageGb.length) {
+      return true;
+    }
+    for (final entry in a.dailyUsageGb.entries) {
+      if (b.dailyUsageGb[entry.key] != entry.value) return true;
+    }
+    return false;
+  }
+
   Future<void> init() async {
     await storage.init();
     _darkMode = storage.getDarkMode();
@@ -161,7 +191,12 @@ class AppController extends ChangeNotifier {
       orElse: () => _profiles.first,
     );
 
-    _quotaConfig = storage.loadQuotaConfig();
+    final loadedQuota = storage.loadQuotaConfig();
+    final sanitizedQuota = loadedQuota.sanitized();
+    _quotaConfig = sanitizedQuota;
+    if (_quotaChanged(loadedQuota, sanitizedQuota)) {
+      unawaited(storage.saveQuotaConfig(_quotaConfig));
+    }
     _deviceMetadata = Map<String, DeviceMetadata>.from(storage.loadDeviceMetadata());
     _personGroups = List<PersonGroup>.from(storage.loadPersonGroups());
     _deviceHistory = List<DeviceHistoryEntry>.from(storage.loadDeviceHistory());
@@ -343,7 +378,7 @@ class AppController extends ChangeNotifier {
       final res = await demo.login(username: 'admin', password: 'demo_user');
       _driver = demo;
       _lastLoginPassword = 'DemoStrong#Password1';
-      _seedDemoDailyUsageIfEmpty();
+      _seedDemoDailyUsage();
       await refreshAll();
       _startBackgroundPolling();
       return res;
@@ -353,18 +388,22 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  void _seedDemoDailyUsageIfEmpty() {
-    if (_quotaConfig.dailyUsageGb.isNotEmpty) return;
+  void _seedDemoDailyUsage() {
     final now = DateTime.now();
     final map = <String, double>{};
     final sample = [8.4, 11.2, 9.6, 14.1, 10.5, 16.3, 12.8];
     for (var i = 6; i >= 0; i--) {
       final d = now.subtract(Duration(days: i));
-      final key =
-          '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
-      map[key] = sample[6 - i];
+      map[QuotaConfig.dateKey(d)] = sample[6 - i];
     }
-    _quotaConfig = _quotaConfig.copyWith(dailyUsageGb: map);
+    _demoQuotaConfig = QuotaConfig(
+      totalPackageGb: 300.0,
+      cycleStartDate: now.subtract(const Duration(days: 6)),
+      cycleLengthDays: 30,
+      dailyUsageGb: map,
+      lastTrackedWanBytes: 0,
+      lastTrackedDate: QuotaConfig.dateKey(now),
+    );
   }
 
   Future<DriverActionResult> adoptWebViewSession({
@@ -419,17 +458,22 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
+    final oldDriver = _driver;
     _stopBackgroundPolling();
-    await _driver?.logout();
     _driver = null;
     _status = null;
     _lteSignal = null;
     _wifiConfig = null;
     _devices = [];
     _smsInbox = [];
+    _staticLeases = [];
+    _portRules = [];
     _routerLedEnabled = null;
     _routerTelnetEnabled = null;
     _isRefreshing = false;
+    _userActionDepth = 0;
+    _pausePollingUntil = null;
+    _demoQuotaConfig = null;
     _macFilterState = const MacFilterState();
     _dailyLimitAlertBanner = null;
     _lastQuotaPersistTime = null;
@@ -438,6 +482,11 @@ class AppController extends ChangeNotifier {
     _sessionConflict = false;
     _lastError = null;
     notifyListeners();
+    if (oldDriver != null) {
+      unawaited(
+        oldDriver.logout().timeout(const Duration(seconds: 2)).catchError((_) {}),
+      );
+    }
   }
 
   void _startBackgroundPolling() {
@@ -569,16 +618,22 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> refreshLiveMetrics() async {
+  Future<void> refreshLiveMetrics({bool force = false}) async {
     final drv = _driver;
     if (drv == null || _isRefreshing) return;
+    if (!force &&
+        (_userActionDepth > 0 ||
+            (_pausePollingUntil != null &&
+                DateTime.now().isBefore(_pausePollingUntil!)))) {
+      return;
+    }
     _isRefreshing = true;
     try {
       final st = await drv.fetchStatus(lightweight: true);
       if (_driver != drv) return;
-      final sig = await drv.fetchLteSignal();
+      final sig = await drv.fetchLteSignal(lightweight: true);
       if (_driver != drv) return;
-      final devs = await drv.fetchConnectedDevices();
+      final devs = await drv.fetchConnectedDevices(lightweight: true);
       if (_driver != drv) return;
       _status = st;
       _lteSignal = sig;
@@ -607,51 +662,92 @@ class AppController extends ChangeNotifier {
 
   void _updateTodayDailyUsage(RouterStatus st) {
     final totalBytes = st.totalWanBytes;
-    if (totalBytes <= 0) return;
+    if (totalBytes <= 0 || totalBytes > QuotaConfig.maxSaneWanBytes) return;
+
+    const maxSinglePollJumpBytes = 500 * 1024 * 1024 * 1024;
+    const realResetCeilingBytes = 2 * 1024 * 1024 * 1024;
 
     final now = DateTime.now();
     final todayKey = QuotaConfig.dateKey(now);
-    final prevDate = _quotaConfig.lastTrackedDate;
-    final prevBytes = _quotaConfig.lastTrackedWanBytes;
+    final current = quotaConfig;
+    final prevDate = current.lastTrackedDate;
+    final prevBytes = current.lastTrackedWanBytes;
 
     int deltaBytes = 0;
     if (prevBytes <= 0 || prevDate.isEmpty) {
+      // First anchor only: never dump cumulative monthly total into today
       deltaBytes = 0;
     } else if (totalBytes >= prevBytes) {
-      deltaBytes = totalBytes - prevBytes;
+      final rawDelta = totalBytes - prevBytes;
+      // Ignore corrupt spike jumps > 500 GB between consecutive polls
+      deltaBytes = rawDelta > maxSinglePollJumpBytes ? 0 : rawDelta;
     } else {
-      // Router rebooted or traffic counter reset
-      deltaBytes = totalBytes;
+      // Counter dropped: treat as real reset only when the new reading is small (< 2 GB)
+      deltaBytes = totalBytes < realResetCeilingBytes ? totalBytes : 0;
     }
 
-    final updated = Map<String, double>.from(_quotaConfig.dailyUsageGb);
-    final prevTodayGb = updated[todayKey] ?? 0.0;
+    final updated = Map<String, double>.from(current.dailyUsageGb);
     final deltaGb = deltaBytes / (1024 * 1024 * 1024);
-    updated[todayKey] = double.parse((prevTodayGb + deltaGb).toStringAsFixed(3));
-
     final dayChanged = prevDate != todayKey;
-    _quotaConfig = _quotaConfig.copyWith(
+
+    if (dayChanged && prevDate.isNotEmpty && deltaGb > 0) {
+      final prevDay = DateTime.tryParse(prevDate);
+      final todayMidnight = DateTime(now.year, now.month, now.day);
+      final prevMidnight =
+          prevDay == null ? null : DateTime(prevDay.year, prevDay.month, prevDay.day);
+      final gapDays =
+          prevMidnight == null ? 0 : todayMidnight.difference(prevMidnight).inDays;
+      if (gapDays >= 2 && gapDays <= 31) {
+        final perDay = deltaGb / gapDays;
+        for (var i = 1; i <= gapDays; i++) {
+          final dKey = QuotaConfig.dateKey(prevMidnight!.add(Duration(days: i)));
+          final existing = updated[dKey] ?? 0.0;
+          final next = (existing + perDay).clamp(0.0, QuotaConfig.maxSaneDailyGb);
+          updated[dKey] = double.parse(next.toStringAsFixed(3));
+        }
+      } else {
+        final prevTodayGb = updated[todayKey] ?? 0.0;
+        final next = (prevTodayGb + deltaGb).clamp(0.0, QuotaConfig.maxSaneDailyGb);
+        updated[todayKey] = double.parse(next.toStringAsFixed(3));
+      }
+    } else {
+      final prevTodayGb = updated[todayKey] ?? 0.0;
+      final next = (prevTodayGb + deltaGb).clamp(0.0, QuotaConfig.maxSaneDailyGb);
+      updated[todayKey] = double.parse(next.toStringAsFixed(3));
+    }
+
+    var nextConfig = current.copyWith(
       dailyUsageGb: updated,
       lastTrackedWanBytes: totalBytes,
       lastTrackedDate: todayKey,
     );
 
-    final shouldPersist = deltaBytes > 0 ||
-        dayChanged ||
-        _lastQuotaPersistTime == null ||
-        now.difference(_lastQuotaPersistTime!).inSeconds >= 30;
-    if (shouldPersist) {
-      _lastQuotaPersistTime = now;
-      unawaited(storage.saveQuotaConfig(_quotaConfig));
+    if (isDemoMode) {
+      _demoQuotaConfig = nextConfig;
+    } else {
+      _quotaConfig = nextConfig;
+      final shouldPersist = deltaBytes > 0 ||
+          dayChanged ||
+          _lastQuotaPersistTime == null ||
+          now.difference(_lastQuotaPersistTime!).inSeconds >= 30;
+      if (shouldPersist) {
+        _lastQuotaPersistTime = now;
+        unawaited(storage.saveQuotaConfig(_quotaConfig));
+      }
     }
 
-    if (_quotaConfig.isDailyLimitReached(now) &&
-        _quotaConfig.lastDailyActionTriggeredDate != todayKey) {
-      _quotaConfig = _quotaConfig.copyWith(lastDailyActionTriggeredDate: todayKey);
-      _lastQuotaPersistTime = now;
-      unawaited(storage.saveQuotaConfig(_quotaConfig));
-      final usedStr = Formatters.formatGb(_quotaConfig.todayUsageGb(now));
-      final capStr = Formatters.formatGb(_quotaConfig.dailyLimitGb);
+    if (nextConfig.isDailyLimitReached(now) &&
+        nextConfig.lastDailyActionTriggeredDate != todayKey) {
+      nextConfig = nextConfig.copyWith(lastDailyActionTriggeredDate: todayKey);
+      if (isDemoMode) {
+        _demoQuotaConfig = nextConfig;
+      } else {
+        _quotaConfig = nextConfig;
+        _lastQuotaPersistTime = now;
+        unawaited(storage.saveQuotaConfig(_quotaConfig));
+      }
+      final usedStr = Formatters.formatGb(nextConfig.todayUsageGb(now));
+      final capStr = Formatters.formatGb(nextConfig.dailyLimitGb);
       _dailyLimitAlertBanner = isArabic
           ? 'تم الوصول للحد اليومي! استهلاك اليوم $usedStr من أصل $capStr.'
           : 'Daily cap reached! Today: $usedStr / $capStr.';
@@ -664,18 +760,17 @@ class AppController extends ChangeNotifier {
     if (drv == null) {
       return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
     }
-    final action = _quotaConfig.dailyLimitAction;
-    final targetSet = _quotaConfig.dailyActionTargetMacs
+    final q = quotaConfig;
+    final action = q.dailyLimitAction;
+    final targetSet = q.dailyActionTargetMacs
         .map(Formatters.normalizeMac)
         .toSet();
-    final capMbps = _quotaConfig.dailyThrottleMbps > 0
-        ? _quotaConfig.dailyThrottleMbps
-        : 2.0;
+    final capMbps = q.dailyThrottleMbps > 0 ? q.dailyThrottleMbps : 2.0;
 
     switch (action) {
       case 'alert_only':
-        final usedStr = Formatters.formatGb(_quotaConfig.todayUsageGb(DateTime.now()));
-        final capStr = Formatters.formatGb(_quotaConfig.dailyLimitGb);
+        final usedStr = Formatters.formatGb(q.todayUsageGb(DateTime.now()));
+        final capStr = Formatters.formatGb(q.dailyLimitGb);
         _dailyLimitAlertBanner = isArabic
             ? 'تنبيه الحد اليومي: استهلاك اليوم $usedStr من أصل $capStr.'
             : 'Daily limit alert: Today $usedStr / $capStr.';
@@ -754,45 +849,47 @@ class AppController extends ChangeNotifier {
     if (targets.isEmpty) {
       return DriverActionResult.fail('لم يتم تحديد أجهزة', 'No devices selected');
     }
-    int okCount = 0;
-    int failCount = 0;
-    DriverActionResult? lastFail;
-    final upload = downloadMbps == null ? null : (downloadMbps * 0.4);
-    for (final d in targets) {
-      final res = await drv.setDeviceSpeedLimit(
-        mac: d.mac,
-        ip: d.ip,
-        downloadMbps: downloadMbps,
-        uploadMbps: upload,
-      );
-      if (res.success) {
-        okCount++;
-      } else {
-        failCount++;
-        lastFail = res;
-      }
-    }
-    if (okCount > 0) {
-      final devs = await drv.fetchConnectedDevices();
-      if (_driver == drv) _processDevices(devs);
-      notifyListeners();
-      final speedLabel = downloadMbps == null
-          ? (isArabic ? 'سرعة مفتوحة' : 'Unlimited')
-          : '${downloadMbps.toStringAsFixed(1)} Mbps';
-      return DriverActionResult.ok(
-        failCount == 0
-            ? 'تم تطبيق $speedLabel على $okCount جهاز بنجاح'
-            : 'تم التطبيق على $okCount جهاز وفشل $failCount جهاز',
-        failCount == 0
-            ? 'Applied $speedLabel to $okCount device(s)'
-            : 'Applied to $okCount device(s), $failCount failed',
-      );
-    }
-    return lastFail ??
-        DriverActionResult.fail(
-          'تعذر تطبيق حد السرعة على الأجهزة المحددة',
-          'Failed to apply speed limit to selected devices',
+    return _runUserAction(() async {
+      int okCount = 0;
+      int failCount = 0;
+      DriverActionResult? lastFail;
+      final upload = downloadMbps == null ? null : (downloadMbps * 0.4);
+      for (final d in targets) {
+        final res = await drv.setDeviceSpeedLimit(
+          mac: d.mac,
+          ip: d.ip,
+          downloadMbps: downloadMbps,
+          uploadMbps: upload,
         );
+        if (res.success) {
+          okCount++;
+        } else {
+          failCount++;
+          lastFail = res;
+        }
+      }
+      if (okCount > 0) {
+        final devs = await drv.fetchConnectedDevices();
+        if (_driver == drv) _processDevices(devs);
+        notifyListeners();
+        final speedLabel = downloadMbps == null
+            ? (isArabic ? 'سرعة مفتوحة' : 'Unlimited')
+            : '${downloadMbps.toStringAsFixed(1)} Mbps';
+        return DriverActionResult.ok(
+          failCount == 0
+              ? 'تم تطبيق $speedLabel على $okCount جهاز بنجاح'
+              : 'تم التطبيق على $okCount جهاز وفشل $failCount جهاز',
+          failCount == 0
+              ? 'Applied $speedLabel to $okCount device(s)'
+              : 'Applied to $okCount device(s), $failCount failed',
+        );
+      }
+      return lastFail ??
+          DriverActionResult.fail(
+            'تعذر تطبيق حد السرعة على الأجهزة المحددة',
+            'Failed to apply speed limit to selected devices',
+          );
+    });
   }
 
   Future<DriverActionResult> applyMacFilter({
@@ -803,29 +900,31 @@ class AppController extends ChangeNotifier {
     if (drv == null) {
       return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
     }
-    final labels = <String, String>{};
-    for (final d in _devices) {
-      labels[d.normalizedMac] = d.displayName;
-    }
-    final res = await drv.applyMacFilter(
-      mode: mode,
-      macs: macs,
-      macLabels: labels,
-    );
-    if (res.success) {
-      try {
-        _macFilterState = await drv.fetchMacFilterState();
-        final devs = await drv.fetchConnectedDevices();
-        if (_driver == drv) _processDevices(devs);
-      } catch (_) {}
-      _addHistory(
-        'MAC_FILTER',
-        '${mode.name.toUpperCase()} (${macs.length})',
-        'mac_filter_${mode.name}',
+    return _runUserAction(() async {
+      final labels = <String, String>{};
+      for (final d in _devices) {
+        labels[d.normalizedMac] = d.displayName;
+      }
+      final res = await drv.applyMacFilter(
+        mode: mode,
+        macs: macs,
+        macLabels: labels,
       );
-      notifyListeners();
-    }
-    return res;
+      if (res.success) {
+        try {
+          _macFilterState = await drv.fetchMacFilterState();
+          final devs = await drv.fetchConnectedDevices();
+          if (_driver == drv) _processDevices(devs);
+        } catch (_) {}
+        _addHistory(
+          'MAC_FILTER',
+          '${mode.name.toUpperCase()} (${macs.length})',
+          'mac_filter_${mode.name}',
+        );
+        notifyListeners();
+      }
+      return res;
+    });
   }
 
   void _processDevices(List<ConnectedDevice> raw) {
@@ -920,31 +1019,35 @@ class AppController extends ChangeNotifier {
         'Block prevented: This is your current admin management phone!',
       );
     }
-    final res = await _driver!.blockDevice(device.mac, deviceName: device.displayName);
-    if (res.success) {
-      _addHistory(device.normalizedMac, device.displayName, 'blocked');
-      try {
-        _macFilterState = await _driver!.fetchMacFilterState();
-        final devs = await _driver!.fetchConnectedDevices();
-        _processDevices(devs);
-      } catch (_) {}
-      notifyListeners();
-    }
-    return res;
+    return _runUserAction(() async {
+      final res = await _driver!.blockDevice(device.mac, deviceName: device.displayName);
+      if (res.success) {
+        _addHistory(device.normalizedMac, device.displayName, 'blocked');
+        try {
+          _macFilterState = await _driver!.fetchMacFilterState();
+          final devs = await _driver!.fetchConnectedDevices();
+          _processDevices(devs);
+        } catch (_) {}
+        notifyListeners();
+      }
+      return res;
+    });
   }
 
   Future<DriverActionResult> unblockDevice(ConnectedDevice device) async {
-    final res = await _driver!.unblockDevice(device.mac);
-    if (res.success) {
-      _addHistory(device.normalizedMac, device.displayName, 'unblocked');
-      try {
-        _macFilterState = await _driver!.fetchMacFilterState();
-        final devs = await _driver!.fetchConnectedDevices();
-        _processDevices(devs);
-      } catch (_) {}
-      notifyListeners();
-    }
-    return res;
+    return _runUserAction(() async {
+      final res = await _driver!.unblockDevice(device.mac);
+      if (res.success) {
+        _addHistory(device.normalizedMac, device.displayName, 'unblocked');
+        try {
+          _macFilterState = await _driver!.fetchMacFilterState();
+          final devs = await _driver!.fetchConnectedDevices();
+          _processDevices(devs);
+        } catch (_) {}
+        notifyListeners();
+      }
+      return res;
+    });
   }
 
   Future<DriverActionResult> setSpeedLimit(
@@ -952,20 +1055,22 @@ class AppController extends ChangeNotifier {
     double? downloadMbps,
     double? uploadMbps,
   }) async {
-    final res = await _driver!.setDeviceSpeedLimit(
-      mac: device.mac,
-      ip: device.ip,
-      downloadMbps: downloadMbps,
-      uploadMbps: uploadMbps,
-    );
-    if (res.success) {
-      try {
-        final devs = await _driver!.fetchConnectedDevices();
-        _processDevices(devs);
-      } catch (_) {}
-      notifyListeners();
-    }
-    return res;
+    return _runUserAction(() async {
+      final res = await _driver!.setDeviceSpeedLimit(
+        mac: device.mac,
+        ip: device.ip,
+        downloadMbps: downloadMbps,
+        uploadMbps: uploadMbps,
+      );
+      if (res.success) {
+        try {
+          final devs = await _driver!.fetchConnectedDevices();
+          _processDevices(devs);
+        } catch (_) {}
+        notifyListeners();
+      }
+      return res;
+    });
   }
 
   Future<void> saveDeviceMetadata({
@@ -1010,14 +1115,20 @@ class AppController extends ChangeNotifier {
 
   // ---- Flexible Quota Management ----
   Future<void> updateQuotaConfig(QuotaConfig config) async {
-    _quotaConfig = config;
-    await storage.saveQuotaConfig(config);
+    final clean = config.sanitized();
+    if (isDemoMode) {
+      _demoQuotaConfig = clean;
+      notifyListeners();
+      return;
+    }
+    _quotaConfig = clean;
+    await storage.saveQuotaConfig(_quotaConfig);
     notifyListeners();
     if (isLoggedIn && _driver != null) {
       unawaited(
         _driver!.syncRouterQuotaPlan(
-          totalGb: config.totalPackageGb,
-          clearDay: config.cycleStartDate.day,
+          totalGb: clean.totalPackageGb,
+          clearDay: clean.cycleStartDate.day,
         ),
       );
     }
@@ -1025,40 +1136,101 @@ class AppController extends ChangeNotifier {
 
   Future<void> calibrateQuotaBaseline({required double alreadyUsedGb}) async {
     final currentBytes = _status?.totalWanBytes ?? 0;
-    _quotaConfig = _quotaConfig.copyWith(
+    final next = quotaConfig.copyWith(
       baselineWanBytes: currentBytes,
-      manualOffsetGb: alreadyUsedGb,
+      manualOffsetGb: alreadyUsedGb.clamp(0.0, QuotaConfig.maxSaneDailyGb * 10),
     );
+    if (isDemoMode) {
+      _demoQuotaConfig = next;
+      notifyListeners();
+      return;
+    }
+    _quotaConfig = next;
+    await storage.saveQuotaConfig(_quotaConfig);
+    notifyListeners();
+  }
+
+  Future<void> setManualDayUsage(String dateKey, double gb) async {
+    final clamped = double.parse(
+      gb.clamp(0.0, QuotaConfig.maxSaneDailyGb).toStringAsFixed(3),
+    );
+    final updated = Map<String, double>.from(quotaConfig.dailyUsageGb);
+    updated[dateKey] = clamped;
+    final next = quotaConfig.copyWith(dailyUsageGb: updated);
+    if (isDemoMode) {
+      _demoQuotaConfig = next;
+      notifyListeners();
+      return;
+    }
+    _quotaConfig = next;
+    await storage.saveQuotaConfig(_quotaConfig);
+    notifyListeners();
+  }
+
+  Future<void> deleteDayUsage(String dateKey) async {
+    final updated = Map<String, double>.from(quotaConfig.dailyUsageGb)
+      ..remove(dateKey);
+    final next = quotaConfig.copyWith(dailyUsageGb: updated);
+    if (isDemoMode) {
+      _demoQuotaConfig = next;
+      notifyListeners();
+      return;
+    }
+    _quotaConfig = next;
+    await storage.saveQuotaConfig(_quotaConfig);
+    notifyListeners();
+  }
+
+  Future<void> clearDailyUsageHistory() async {
+    final todayKey = QuotaConfig.dateKey(DateTime.now());
+    final rawBytes = _status?.totalWanBytes ?? 0;
+    final safeBytes =
+        (rawBytes >= 0 && rawBytes <= QuotaConfig.maxSaneWanBytes) ? rawBytes : 0;
+    final next = quotaConfig.copyWith(
+      dailyUsageGb: {todayKey: 0.0},
+      lastTrackedWanBytes: safeBytes,
+      lastTrackedDate: todayKey,
+      lastDailyActionTriggeredDate: '',
+    );
+    _dailyLimitAlertBanner = null;
+    if (isDemoMode) {
+      _demoQuotaConfig = next;
+      notifyListeners();
+      return;
+    }
+    _quotaConfig = next;
     await storage.saveQuotaConfig(_quotaConfig);
     notifyListeners();
   }
 
   // ---- Wi-Fi Actions ----
   Future<DriverActionResult> updateWifi(WifiConfig config) async {
-    final res = await _driver!.updateWifiConfig(config);
-    if (res.success) {
-      _wifiConfig = config;
-      notifyListeners();
-    }
-    return res;
+    return _runUserAction(() async {
+      final res = await _driver!.updateWifiConfig(config);
+      if (res.success) {
+        _wifiConfig = config;
+        notifyListeners();
+      }
+      return res;
+    });
   }
 
   // ---- 4G LTE & SIM Actions ----
   Future<DriverActionResult> toggleMobileData(bool enabled) async {
-    final res = await _driver!.setMobileDataEnabled(enabled);
-    if (res.success) await refreshLiveMetrics();
+    final res = await _runUserAction(() => _driver!.setMobileDataEnabled(enabled));
+    if (res.success) await refreshLiveMetrics(force: true);
     return res;
   }
 
   Future<DriverActionResult> changeNetworkMode(String mode) async {
-    final res = await _driver!.setNetworkMode(mode);
-    if (res.success) await refreshLiveMetrics();
+    final res = await _runUserAction(() => _driver!.setNetworkMode(mode));
+    if (res.success) await refreshLiveMetrics(force: true);
     return res;
   }
 
   Future<DriverActionResult> applyBandLock(List<String> bands) async {
-    final res = await _driver!.setLteBandLock(bands);
-    if (res.success) await refreshLiveMetrics();
+    final res = await _runUserAction(() => _driver!.setLteBandLock(bands));
+    if (res.success) await refreshLiveMetrics(force: true);
     return res;
   }
 
@@ -1067,12 +1239,14 @@ class AppController extends ChangeNotifier {
     required String username,
     required String protocol,
   }) async {
-    final res = await _driver!.updateApn(
-      apnName: apnName,
-      username: username,
-      protocol: protocol,
+    final res = await _runUserAction(
+      () => _driver!.updateApn(
+        apnName: apnName,
+        username: username,
+        protocol: protocol,
+      ),
     );
-    if (res.success) await refreshLiveMetrics();
+    if (res.success) await refreshLiveMetrics(force: true);
     return res;
   }
 
@@ -1100,8 +1274,8 @@ class AppController extends ChangeNotifier {
 
   // ---- DNS, DHCP, Ports, Parental, Reboot ----
   Future<DriverActionResult> applyDns(String primary, String secondary) async {
-    final res = await _driver!.updateDns(primary, secondary);
-    if (res.success) await refreshLiveMetrics();
+    final res = await _runUserAction(() => _driver!.updateDns(primary, secondary));
+    if (res.success) await refreshLiveMetrics(force: true);
     return res;
   }
 
@@ -1142,8 +1316,8 @@ class AppController extends ChangeNotifier {
   }
 
   Future<DriverActionResult> toggleUpnp(bool enabled) async {
-    final res = await _driver!.setUpnpEnabled(enabled);
-    if (res.success) await refreshLiveMetrics();
+    final res = await _runUserAction(() => _driver!.setUpnpEnabled(enabled));
+    if (res.success) await refreshLiveMetrics(force: true);
     return res;
   }
 
@@ -1151,21 +1325,23 @@ class AppController extends ChangeNotifier {
     if (_driver == null) {
       return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
     }
-    final res = await _driver!.setRouterLedEnabled(enabled);
-    if (res.success) {
-      _routerLedEnabled = enabled;
-      notifyListeners();
-    }
-    return res;
+    return _runUserAction(() async {
+      final res = await _driver!.setRouterLedEnabled(enabled);
+      if (res.success) {
+        _routerLedEnabled = enabled;
+        notifyListeners();
+      }
+      return res;
+    });
   }
 
   Future<DriverActionResult> clearRouterTrafficCounters() async {
     if (_driver == null) {
       return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
     }
-    final res = await _driver!.clearTrafficStats();
+    final res = await _runUserAction(() => _driver!.clearTrafficStats());
     if (res.success) {
-      await refreshLiveMetrics();
+      await refreshLiveMetrics(force: true);
       notifyListeners();
     }
     return res;
@@ -1175,13 +1351,19 @@ class AppController extends ChangeNotifier {
     if (_driver == null) {
       return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
     }
-    final res = await _driver!.setRouterTelnetEnabled(enabled);
-    if (res.success) {
-      _routerTelnetEnabled = enabled;
-      await upsertProfile(_driver!.profile);
-    }
-    notifyListeners();
-    return res;
+    return _runUserAction(() async {
+      final res = await _driver!.setRouterTelnetEnabled(enabled);
+      if (res.success) {
+        _routerTelnetEnabled = enabled;
+        await upsertProfile(_driver!.profile);
+      } else {
+        try {
+          _routerTelnetEnabled = await _driver!.fetchRouterTelnetEnabled();
+        } catch (_) {}
+      }
+      notifyListeners();
+      return res;
+    });
   }
 
   Future<DriverActionResult> configureAndTestTelnetBridge({
@@ -1193,21 +1375,23 @@ class AppController extends ChangeNotifier {
     if (_driver == null) {
       return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
     }
-    if (password != null &&
-        password.isNotEmpty &&
-        _rememberCreds &&
-        !_driver!.isDemo) {
-      unawaited(storage.saveTelnetPassword(_activeProfile.id, password));
-    }
-    final res = await _driver!.activateTelnetBridge(
-      enabled: enabled,
-      port: port,
-      username: username,
-      password: password,
-    );
-    await upsertProfile(_driver!.profile);
-    notifyListeners();
-    return res;
+    return _runUserAction(() async {
+      if (password != null &&
+          password.isNotEmpty &&
+          _rememberCreds &&
+          !_driver!.isDemo) {
+        unawaited(storage.saveTelnetPassword(_activeProfile.id, password));
+      }
+      final res = await _driver!.activateTelnetBridge(
+        enabled: enabled,
+        port: port,
+        username: username,
+        password: password,
+      );
+      await upsertProfile(_driver!.profile);
+      notifyListeners();
+      return res;
+    });
   }
 
   Future<void> saveParentalSchedule(ParentalSchedule schedule) async {
@@ -1237,8 +1421,8 @@ class AppController extends ChangeNotifier {
   }
 
   Future<DriverActionResult> rebootRouter() async {
-    final res = await _driver!.rebootRouter();
-    if (res.success) await refreshLiveMetrics();
+    final res = await _runUserAction(() => _driver!.rebootRouter());
+    if (res.success) await refreshLiveMetrics(force: true);
     return res;
   }
 

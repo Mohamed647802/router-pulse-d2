@@ -305,77 +305,8 @@ class ToolsScreen extends StatelessWidget {
               ? 'جسر Telnet المخفي (تثبيت الترددات وتحديد السرعة)'
               : 'Hidden Telnet Bridge (Band Lock & QoS)',
         ),
-        AppCard(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  StatusPill(
-                    label: ctrl.isTelnetBridgeActive
-                        ? (ar ? 'Via Telnet نشط' : 'Via Telnet Active')
-                        : (ar ? 'غير متصل' : 'Inactive'),
-                    color: ctrl.isTelnetBridgeActive
-                        ? AppTheme.successGreen
-                        : AppTheme.warningAmber,
-                    icon: ctrl.isTelnetBridgeActive
-                        ? Icons.check_circle_outline_rounded
-                        : Icons.terminal_rounded,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      ar ? 'محلي على الواي فاي فقط (LAN)' : 'Local Wi-Fi only (LAN)',
-                      style: const TextStyle(fontSize: 12, color: Colors.grey),
-                      textAlign: TextAlign.end,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                secondary: const Icon(Icons.lock_open_rounded, color: AppTheme.vodafoneCrimson),
-                title: Text(
-                  ar
-                      ? 'تفعيل خدمة Telnet المخفية في الراوتر (LAN فقط)'
-                      : 'Enable Hidden Router Telnet (LAN Only)',
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-                subtitle: Text(
-                  ar
-                      ? 'فودافون تخفي هذا الزر من صفحة الإعدادات — يرسل أمر التفعيل مباشرة لمسار النظام الداخلي بدون فتح WAN'
-                      : 'Hidden by Vodafone web UI — toggles TelnetServiceEnable directly via system API (LAN only)',
-                ),
-                value: ctrl.routerTelnetEnabled ?? false,
-                onChanged: (v) async {
-                  final res = await ctrl.toggleRouterTelnet(v);
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        backgroundColor: res.success ? AppTheme.successGreen : AppTheme.dangerRed,
-                        content: Text(ar ? res.messageAr : res.messageEn),
-                      ),
-                    );
-                  }
-                },
-              ),
-              const Divider(),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.terminal_rounded, color: AppTheme.infoBlue),
-                title: Text(
-                  ar ? 'إعداد وفحص اتصال جسر Telnet' : 'Configure & Test Telnet Bridge',
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-                subtitle: Text(
-                  '${ctrl.activeProfile.telnetUsername}@${ctrl.activeProfile.host}:${ctrl.activeProfile.telnetPort}',
-                ),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => _showTelnetConfigSheet(context, ctrl),
-              ),
-            ],
-          ),
+        _TelnetBridgeCard(
+          onOpenConfig: () => _showTelnetConfigSheet(context, ctrl),
         ),
 
         const SizedBox(height: 18),
@@ -1008,6 +939,123 @@ class ToolsScreen extends StatelessWidget {
             ),
           );
         },
+      ),
+    );
+  }
+}
+
+class _TelnetBridgeCard extends StatefulWidget {
+  final VoidCallback onOpenConfig;
+
+  const _TelnetBridgeCard({required this.onOpenConfig});
+
+  @override
+  State<_TelnetBridgeCard> createState() => _TelnetBridgeCardState();
+}
+
+class _TelnetBridgeCardState extends State<_TelnetBridgeCard> {
+  bool _toggling = false;
+
+  Future<void> _onToggle(AppController ctrl, bool value) async {
+    if (_toggling) return;
+    final ar = ctrl.isArabic;
+    setState(() => _toggling = true);
+    final res = await ctrl.toggleRouterTelnet(value);
+    if (!mounted) return;
+    setState(() => _toggling = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        backgroundColor: res.success ? AppTheme.successGreen : AppTheme.dangerRed,
+        duration: Duration(seconds: res.success ? 4 : 7),
+        content: Text(ar ? res.messageAr : res.messageEn),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = context.watch<AppController>();
+    final ar = ctrl.isArabic;
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              StatusPill(
+                label: ctrl.isTelnetBridgeActive
+                    ? (ar ? 'Via Telnet نشط' : 'Via Telnet Active')
+                    : (ar ? 'غير متصل' : 'Inactive'),
+                color: ctrl.isTelnetBridgeActive
+                    ? AppTheme.successGreen
+                    : AppTheme.warningAmber,
+                icon: ctrl.isTelnetBridgeActive
+                    ? Icons.check_circle_outline_rounded
+                    : Icons.terminal_rounded,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  ar ? 'محلي على الواي فاي فقط (LAN)' : 'Local Wi-Fi only (LAN)',
+                  style: const TextStyle(fontSize: 12, color: Colors.grey),
+                  textAlign: TextAlign.end,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            secondary: _toggling
+                ? const SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(strokeWidth: 2.4),
+                  )
+                : const Icon(Icons.lock_open_rounded, color: AppTheme.vodafoneCrimson),
+            title: Text(
+              ar
+                  ? 'تفعيل خدمة Telnet المخفية في الراوتر (LAN فقط)'
+                  : 'Enable Hidden Router Telnet (LAN Only)',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            subtitle: Text(
+              ar
+                  ? 'يرسل أمر التفعيل لمسار النظام الداخلي ويتحقق فعلياً من فتح المنافذ 23 / 2323 / 8023'
+                  : 'Sends TelnetServiceEnable via system API and verifies LAN ports 23 / 2323 / 8023',
+            ),
+            value: ctrl.routerTelnetEnabled ?? false,
+            onChanged: _toggling ? null : (v) => _onToggle(ctrl, v),
+          ),
+          Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: AppTheme.warningAmber.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(
+              ar
+                  ? 'ملاحظة: بعض إصدارات سوفتوير فودافون مصر تُبقي منفذ 23 مغلقاً حتى بعد قبول الأمر (200 OK). كل المزايا الأساسية (الواي فاي، الأجهزة، القائمة البيضاء/السوداء، SMS، الباقة، DNS) تعمل مباشرةً عبر HTTP بدون الحاجة إلى Telnet.'
+                  : 'Note: Some Vodafone Egypt firmware builds keep port 23 closed even after accepting 200 OK. Core HTTP features (Wi-Fi, Devices, Whitelist/Blacklist, SMS, Quota, DNS) work natively without Telnet.',
+              style: const TextStyle(fontSize: 11.5),
+            ),
+          ),
+          const Divider(),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.terminal_rounded, color: AppTheme.infoBlue),
+            title: Text(
+              ar ? 'إعداد وفحص اتصال جسر Telnet' : 'Configure & Test Telnet Bridge',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            subtitle: Text(
+              '${ctrl.activeProfile.telnetUsername}@${ctrl.activeProfile.host}:${ctrl.activeProfile.telnetPort}',
+            ),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: widget.onOpenConfig,
+          ),
+        ],
       ),
     );
   }

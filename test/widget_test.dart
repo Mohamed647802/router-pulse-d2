@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
@@ -717,6 +718,10 @@ void main() {
 
   group('v1.4.0 hidden Telnet toggle & bridge tests', () {
     test('GreenpacketD2Driver reads and toggles TelnetServiceEnable strictly LAN-only', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+
+      String telnetState = 'Disable';
       Map<String, dynamic>? postedBody;
       final adapter = _MockAdapter((opts) async {
         if (opts.uri.path == '/web/v1/setting/system/devicemanagement/config') {
@@ -725,7 +730,7 @@ void main() {
               'code': 200,
               'msg': 'ok',
               'data': {
-                'TelnetServiceEnable': 'Disable',
+                'TelnetServiceEnable': telnetState,
                 'SSHServiceEnable': 'Disable',
                 'HttpFromWANEnable': 'Disable',
                 'SSHFromWANEnable': 'Disable',
@@ -736,6 +741,7 @@ void main() {
             postedBody = opts.data is Map
                 ? (opts.data as Map).map((k, v) => MapEntry(k.toString(), v))
                 : jsonDecode(opts.data.toString()) as Map<String, dynamic>;
+            telnetState = postedBody!['TelnetServiceEnable']?.toString() ?? telnetState;
             return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
           }
         }
@@ -746,12 +752,13 @@ void main() {
         ..httpClientAdapter = adapter;
 
       final drv = GreenpacketD2Driver(
-        profile: const RouterProfile(
+        profile: RouterProfile(
           id: 'telnet_t1',
           name: 'D2',
           host: '127.0.0.1',
           useHttps: true,
           username: 'Vodafone',
+          telnetPort: server.port,
         ),
         dio: dio,
       );
@@ -1183,16 +1190,373 @@ Chain RP_ACCT (1 references)
 
       expect(find.text('الحد اليومي والإجراء التلقائي'), findsOneWidget);
       await tester.scrollUntilVisible(
-        find.text('حاسبة الاستهلاك التفصيلية يوم بيوم'),
+        find.text('سجل استهلاك كل يوم على حدة (يوم بيوم)'),
         300,
         scrollable: find.byType(Scrollable).first,
       );
-      expect(find.text('حاسبة الاستهلاك التفصيلية يوم بيوم'), findsOneWidget);
+      expect(find.text('سجل استهلاك كل يوم على حدة (يوم بيوم)'), findsOneWidget);
+      expect(find.text('إضافة يوم'), findsOneWidget);
+      expect(find.text('تصفير السجل اليومي'), findsOneWidget);
       expect(find.text('تحديد عدة أيام'), findsOneWidget);
       expect(find.text('من تاريخ بداية'), findsOneWidget);
 
       await tester.runAsync(() => controller.disconnect());
       await tester.pump();
+    });
+  });
+
+  group('v2.1.0 back-nav, quota sanitization, MAC verification, and honest Telnet', () {
+    testWidgets('back button goes Devices -> Home -> instant logout to LoginScreen', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final controller = AppController(
+        storage: _TestStorage(),
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+      await tester.pumpWidget(RouterPulseApp(controller: controller));
+      await tester.pump(const Duration(milliseconds: 200));
+
+      await tester.runAsync(() => controller.launchDemoMode());
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byType(NavigationBar), findsOneWidget);
+
+      // Navigate to Devices tab
+      await tester.tap(find.byIcon(Icons.devices_outlined));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('Galaxy-S24-Ultra'), findsOneWidget);
+
+      // First back press: returns to Home tab (index 0)
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(controller.isLoggedIn, isTrue);
+      expect(find.byType(NavigationBar), findsOneWidget);
+      expect(find.text('المتصلين'), findsWidgets);
+
+      // Second back press on Home tab: logs out immediately to LoginScreen
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(controller.isLoggedIn, isFalse);
+      expect(find.text('RouterPulse D2'), findsOneWidget);
+    });
+
+    test('parseTrafficBytes, QuotaConfig.sanitized(), and Demo Mode storage isolation', () async {
+      expect(GreenpacketD2Driver.parseTrafficBytes('171799G'), 0);
+      expect(
+        GreenpacketD2Driver.parseTrafficBytes('1,234.5 MB'),
+        (1234.5 * 1024 * 1024).round(),
+      );
+      expect(
+        GreenpacketD2Driver.parseTrafficBytes(42.5, unitHint: 'GB'),
+        (42.5 * 1024 * 1024 * 1024).round(),
+      );
+
+      SharedPreferences.setMockInitialValues({});
+      final storage = _TestStorage();
+      await storage.init();
+      await storage.saveQuotaConfig(
+        QuotaConfig(
+          totalPackageGb: 300,
+          cycleStartDate: DateTime(2026, 12, 1),
+          dailyUsageGb: const {
+            '2026-12-25': 171799.0,
+            '2026-12-24': 4.5,
+          },
+          lastTrackedWanBytes: 99999999999999999,
+          lastTrackedDate: '2026-12-25',
+        ),
+      );
+
+      final controller = AppController(
+        storage: storage,
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+
+      expect(controller.quotaConfig.dailyUsageGb.containsKey('2026-12-25'), isFalse);
+      expect(controller.quotaConfig.dailyUsageGb['2026-12-24'], 4.5);
+      expect(controller.quotaConfig.lastTrackedWanBytes, 0);
+
+      // Launch Demo Mode: 7-day sample must NOT pollute real storage
+      await controller.launchDemoMode();
+      expect(controller.quotaConfig.dailyUsageGb.length, 7);
+      expect(storage.loadQuotaConfig().dailyUsageGb, {'2026-12-24': 4.5});
+
+      await controller.disconnect();
+      expect(controller.quotaConfig.dailyUsageGb, {'2026-12-24': 4.5});
+    });
+
+    test('day-by-day delta tracking guards first anchor, drops, splits 3-day gap, and supports manual edits', () async {
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+
+      double mockMonthlyGb = 100.0;
+      server.listen((req) async {
+        req.response.headers.contentType = ContentType.json;
+        if (req.uri.path == '/web/v1/setting/network/wan/gettraffic') {
+          req.response.write(jsonEncode({
+            'code': 200,
+            'msg': 'ok',
+            'data': {'MonthlyRecvDataUsage': '${mockMonthlyGb}GB'},
+          }));
+        } else {
+          req.response.write(jsonEncode({'code': 200, 'msg': 'ok', 'data': {}}));
+        }
+        await req.response.close();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      final storage = _TestStorage();
+      final controller = AppController(
+        storage: storage,
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+
+      final now = DateTime.now();
+      final todayKey = QuotaConfig.dateKey(now);
+      final dayMinus1 = QuotaConfig.dateKey(now.subtract(const Duration(days: 1)));
+      final dayMinus2 = QuotaConfig.dateKey(now.subtract(const Duration(days: 2)));
+      final dayMinus3 = QuotaConfig.dateKey(now.subtract(const Duration(days: 3)));
+      final gbBytes = 1024 * 1024 * 1024;
+
+      // Clear baseline and connect via local mock server
+      await controller.updateQuotaConfig(
+        QuotaConfig(
+          totalPackageGb: 300,
+          cycleStartDate: now,
+          dailyUsageGb: const {},
+          lastTrackedWanBytes: 0,
+          lastTrackedDate: '',
+        ),
+      );
+      await controller.adoptWebViewSession(
+        host: '127.0.0.1:${server.port}',
+        useHttps: false,
+        authToken: 'tok',
+      );
+      // Wait deterministically for initial unawaited refreshAll() to finish
+      for (var i = 0; i < 60 && controller.quotaConfig.lastTrackedWanBytes == 0; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+
+      // 1) First anchor (100 GB) must NOT dump 100 GB into today
+      expect(controller.quotaConfig.todayUsageGb(now), 0.0);
+      expect(controller.quotaConfig.lastTrackedWanBytes, 100 * gbBytes);
+
+      // 2) Counter increase by +2 GB adds 2.0 GB to today (retry while initial refreshAll finishes)
+      mockMonthlyGb = 102.0;
+      for (var i = 0; i < 40; i++) {
+        await controller.refreshLiveMetrics(force: true);
+        if (controller.quotaConfig.lastTrackedWanBytes == 102 * gbBytes) break;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(controller.quotaConfig.todayUsageGb(now), closeTo(2.0, 0.01));
+
+      // 3) Counter drop from 102 GB to 50 GB (not < 2 GB) must NOT dump 50 GB
+      mockMonthlyGb = 50.0;
+      await controller.refreshLiveMetrics(force: true);
+      expect(controller.quotaConfig.todayUsageGb(now), closeTo(2.0, 0.01));
+      expect(controller.quotaConfig.lastTrackedWanBytes, 50 * gbBytes);
+
+      // 4) 3-day gap with +9 GB splits 3.0 GB evenly across day-2, day-1, today
+      await controller.updateQuotaConfig(
+        controller.quotaConfig.copyWith(
+          dailyUsageGb: const {},
+          lastTrackedWanBytes: 50 * gbBytes,
+          lastTrackedDate: dayMinus3,
+        ),
+      );
+      mockMonthlyGb = 59.0;
+      await controller.refreshLiveMetrics(force: true);
+      expect(controller.quotaConfig.dailyUsageGb[dayMinus2], closeTo(3.0, 0.01));
+      expect(controller.quotaConfig.dailyUsageGb[dayMinus1], closeTo(3.0, 0.01));
+      expect(controller.quotaConfig.dailyUsageGb[todayKey], closeTo(3.0, 0.01));
+
+      // 5) Manual day edit, delete, and clear history
+      await controller.setManualDayUsage('2026-12-20', 7.25);
+      expect(controller.quotaConfig.dailyUsageGb['2026-12-20'], 7.25);
+      await controller.deleteDayUsage('2026-12-20');
+      expect(controller.quotaConfig.dailyUsageGb.containsKey('2026-12-20'), isFalse);
+
+      await controller.clearDailyUsageHistory();
+      expect(controller.quotaConfig.dailyUsageGb, {todayKey: 0.0});
+      expect(controller.quotaConfig.lastTrackedWanBytes, 59 * gbBytes);
+
+      await controller.disconnect();
+    });
+
+    test('MAC filter drops ghost MACs, falls back to per-item POST, and rolls back empty Whitelist', () async {
+      // 1) Ghost MAC filtering + per-item fallback recovery
+      List<Map<String, dynamic>> fwItems = [];
+      String fwMode = 'Disable';
+      final adapter1 = _MockAdapter((opts) async {
+        if (opts.uri.path == '/web/v1/setting/host/hostsinfo') {
+          return _jsonResponse({
+            'code': 200,
+            'msg': 'ok',
+            'data': {
+              'OnlineItems': [
+                {'MacAddress': '00:00:00:00:00:00', 'IpAddress': '192.168.0.73', 'HostName': 'Device'},
+                {'MacAddress': 'FF:FF:FF:FF:FF:FF', 'IpAddress': '192.168.0.255', 'HostName': 'Broadcast'},
+                {'MacAddress': '26:73:83:8C:4C:F7', 'IpAddress': '192.168.0.73', 'HostName': 'Samsung-Badawy'},
+              ],
+              'OfflineItems': [],
+            },
+          });
+        }
+        if (opts.uri.path == '/web/v1/setting/firewall/macblackwhilefilter') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Items': fwItems}});
+          }
+          final body = opts.data as Map;
+          // Ignore full-list writes silently (simulate buggy firmware), accept per-item POST with MacAddress
+          if (opts.method == 'POST' && !body.containsKey('Items') && body.containsKey('MacAddress')) {
+            fwItems = [
+              {'MacAddress': body['MacAddress'].toString(), 'Status': 'Enable'},
+            ];
+          }
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        if (opts.uri.path == '/web/v1/setting/firewall/macblackwhileconfig') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'FwMacFilterMode': fwMode}});
+          }
+          fwMode = (opts.data as Map)['FwMacFilterMode'].toString();
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+      });
+
+      final dio1 = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapter1;
+      final drv1 = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'mf_v21',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio1,
+      );
+      drv1.adoptAuthenticatedSession(baseUrl: 'https://192.168.0.1', authToken: 'tok');
+
+      final devs = await drv1.fetchConnectedDevices();
+      expect(devs.map((d) => d.normalizedMac).toList(), ['26:73:83:8C:4C:F7']);
+
+      final recovered = await drv1.applyMacFilter(
+        mode: MacFilterMode.blacklist,
+        macs: ['26:73:83:8C:4C:F7'],
+      );
+      expect(recovered.success, isTrue);
+      expect(fwItems.length, 1);
+
+      // 2) All list writes silently dropped -> Whitelist MUST roll mode back to Disable and fail
+      String fwMode2 = 'Disable';
+      final adapter2 = _MockAdapter((opts) async {
+        if (opts.uri.path == '/web/v1/setting/firewall/macblackwhilefilter') {
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Items': []}});
+        }
+        if (opts.uri.path == '/web/v1/setting/firewall/macblackwhileconfig') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'FwMacFilterMode': fwMode2}});
+          }
+          fwMode2 = (opts.data as Map)['FwMacFilterMode'].toString();
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+      });
+      final dio2 = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapter2;
+      final drv2 = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'mf_v21_rb',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio2,
+      );
+      drv2.adoptAuthenticatedSession(baseUrl: 'https://192.168.0.1', authToken: 'tok');
+
+      final rolledBack = await drv2.applyMacFilter(
+        mode: MacFilterMode.whitelist,
+        macs: ['26:73:83:8C:4C:F7'],
+      );
+      expect(rolledBack.success, isFalse);
+      expect(fwMode2, 'Disable');
+    });
+
+    test('Telnet honestly fails if firmware reverts Disable or keeps LAN ports closed', () async {
+      // Case 1: GET reverts to Disable after POST
+      final adapterRevert = _MockAdapter((opts) async {
+        if (opts.uri.path == '/web/v1/setting/system/devicemanagement/config') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {'TelnetServiceEnable': 'Disable'},
+            });
+          }
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+      });
+      final dioRevert = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapterRevert;
+      final drvRevert = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'tel_rev',
+          name: 'D2',
+          host: '127.0.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+          telnetPort: 19923,
+        ),
+        dio: dioRevert,
+      );
+      drvRevert.adoptAuthenticatedSession(baseUrl: 'https://127.0.0.1', authToken: 'tok');
+      final revRes = await drvRevert.setRouterTelnetEnabled(true);
+      expect(revRes.success, isFalse);
+
+      // Case 2: GET persists Enable, but ports 23/2323/8023/19923 remain closed
+      String persisted = 'Disable';
+      final adapterClosed = _MockAdapter((opts) async {
+        if (opts.uri.path == '/web/v1/setting/system/devicemanagement/config') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {'TelnetServiceEnable': persisted},
+            });
+          }
+          persisted = (opts.data as Map)['TelnetServiceEnable'].toString();
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+      });
+      final dioClosed = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapterClosed;
+      final drvClosed = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'tel_cls',
+          name: 'D2',
+          host: '127.0.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+          telnetPort: 19923,
+        ),
+        dio: dioClosed,
+      );
+      drvClosed.adoptAuthenticatedSession(baseUrl: 'https://127.0.0.1', authToken: 'tok');
+      final clsRes = await drvClosed.setRouterTelnetEnabled(true);
+      expect(clsRes.success, isFalse);
+      expect(persisted, 'Enable');
     });
   });
 }

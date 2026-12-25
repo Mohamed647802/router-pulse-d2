@@ -308,7 +308,7 @@ class DemoRouterDriver implements RouterDriver {
   }
 
   @override
-  Future<LteSignalInfo> fetchLteSignal() async {
+  Future<LteSignalInfo> fetchLteSignal({bool lightweight = false}) async {
     final jitterRsrp = (_signal.rsrp + (_rng.nextInt(5) - 2)).clamp(-115, -65);
     final jitterSinr = (_signal.sinr + (_rng.nextDouble() * 2.4 - 1.2)).clamp(-2.0, 28.0);
     final jitterRsrq = (_signal.rsrq + (_rng.nextInt(3) - 1)).clamp(-18, -5);
@@ -322,7 +322,7 @@ class DemoRouterDriver implements RouterDriver {
   }
 
   @override
-  Future<List<ConnectedDevice>> fetchConnectedDevices() async {
+  Future<List<ConnectedDevice>> fetchConnectedDevices({bool lightweight = false}) async {
     _devices = _devices.map((d) {
       if (!d.isOnline || d.isBlocked || !_mobileDataEnabled) {
         return d.copyWith(currentSpeedMbps: 0);

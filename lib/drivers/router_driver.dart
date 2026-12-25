@@ -55,8 +55,8 @@ abstract class RouterDriver {
   Future<bool> keepSessionAlive();
 
   Future<RouterStatus> fetchStatus({bool lightweight = false});
-  Future<LteSignalInfo> fetchLteSignal();
-  Future<List<ConnectedDevice>> fetchConnectedDevices();
+  Future<LteSignalInfo> fetchLteSignal({bool lightweight = false});
+  Future<List<ConnectedDevice>> fetchConnectedDevices({bool lightweight = false});
   Future<List<String>> fetchBlockedMacs();
   Future<MacFilterState> fetchMacFilterState() async => const MacFilterState();
   Future<DriverActionResult> applyMacFilter({

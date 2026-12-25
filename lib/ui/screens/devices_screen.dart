@@ -10,6 +10,7 @@ import '../../models/network_tools_models.dart';
 import '../../models/router_capabilities.dart';
 import '../../providers/app_controller.dart';
 import '../widgets/common_widgets.dart';
+import 'router_webview_screen.dart';
 
 class DevicesScreen extends StatefulWidget {
   const DevicesScreen({super.key});
@@ -571,6 +572,7 @@ class _DevicesScreenState extends State<DevicesScreen>
               }
             }
 
+            if (!ctx.mounted) return;
             if (mode == MacFilterMode.whitelist &&
                 adminMacs.isNotEmpty &&
                 !macList.any(adminMacs.contains)) {
@@ -621,15 +623,34 @@ class _DevicesScreenState extends State<DevicesScreen>
               }
             }
 
+            if (!ctx.mounted) return;
             setS(() => applying = true);
             final res = await ctrl.applyMacFilter(mode: mode, macs: macList);
             if (!ctx.mounted) return;
             setS(() => applying = false);
             Navigator.pop(ctx);
+            if (!mounted) return;
+            final nav = Navigator.of(context);
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 backgroundColor: res.success ? null : AppTheme.warningAmber,
+                duration: Duration(seconds: res.success ? 4 : 7),
                 content: Text(ar ? res.messageAr : res.messageEn),
+                action: res.success
+                    ? null
+                    : SnackBarAction(
+                        label: ar ? 'صفحة الراوتر' : 'Router Page',
+                        textColor: Colors.black,
+                        onPressed: () {
+                          nav.push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => RouterWebViewScreen(
+                                initialUrl: ctrl.activeProfile.baseUrl,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
               ),
             );
           }

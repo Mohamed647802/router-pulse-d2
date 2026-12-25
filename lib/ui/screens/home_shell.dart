@@ -50,7 +50,17 @@ class _HomeShellState extends State<HomeShell> {
       s.navTools,
     ];
 
-    return Scaffold(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        if (_index != 0) {
+          setState(() => _index = 0);
+        } else {
+          await ctrl.disconnect();
+        }
+      },
+      child: Scaffold(
       appBar: AppBar(
         title: Row(
           children: [
@@ -124,6 +134,7 @@ class _HomeShellState extends State<HomeShell> {
             label: s.navTools,
           ),
         ],
+      ),
       ),
     );
   }

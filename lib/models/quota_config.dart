@@ -50,8 +50,30 @@ class QuotaConfig {
     );
   }
 
+  static const double maxSaneDailyGb = 2000.0;
+  static const int maxSaneWanBytes = 20 * 1024 * 1024 * 1024 * 1024; // 20 TB
+
   static String dateKey(DateTime d) =>
       '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  /// Removes corrupt/overflowed entries (e.g. 171799 GB spikes) and resets impossible WAN baselines.
+  QuotaConfig sanitized() {
+    final cleanDays = <String, double>{};
+    for (final entry in dailyUsageGb.entries) {
+      if (entry.value >= 0 && entry.value <= maxSaneDailyGb) {
+        cleanDays[entry.key] = entry.value;
+      }
+    }
+    final cleanLastBytes = (lastTrackedWanBytes >= 0 && lastTrackedWanBytes <= maxSaneWanBytes)
+        ? lastTrackedWanBytes
+        : 0;
+    final cleanLastDate = cleanLastBytes == 0 ? '' : lastTrackedDate;
+    return copyWith(
+      dailyUsageGb: cleanDays,
+      lastTrackedWanBytes: cleanLastBytes,
+      lastTrackedDate: cleanLastDate,
+    );
+  }
 
   double todayUsageGb(DateTime now) => dailyUsageGb[dateKey(now)] ?? 0.0;
 
