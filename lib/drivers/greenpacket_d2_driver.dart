@@ -66,10 +66,19 @@ class GreenpacketD2Driver implements RouterDriver {
   Map<String, dynamic> _cachedApnStatus = {};
   Map<String, dynamic> _cachedWifiLan = {};
   Map<String, dynamic> _cachedTrafficPlan = {};
+  Map<String, dynamic> _cachedStatistics = {};
+  String? _activeQosEndpoint;
   int _lightweightTick = 0;
   bool _jsSchemaDiscovered = false;
   Map<String, dynamic> _discoveredMacHints = {};
   int? _winningMacAddVariant;
+  List<Map<String, dynamic>> _learnedMacSchemas;
+  String _lastMacWriteError = '';
+
+  @override
+  void setLearnedMacSchemas(List<Map<String, dynamic>> schemas) {
+    _learnedMacSchemas = List<Map<String, dynamic>>.from(schemas);
+  }
 
   RouterCapabilities _capabilities = const RouterCapabilities(
     macFiltering: FeatureSupport.native,
@@ -91,9 +100,11 @@ class GreenpacketD2Driver implements RouterDriver {
   GreenpacketD2Driver({
     required RouterProfile profile,
     Map<String, String>? endpointOverrides,
+    List<Map<String, dynamic>>? learnedMacSchemas,
     Dio? dio,
   })  : _profile = profile,
         _endpointOverrides = endpointOverrides ?? const {},
+        _learnedMacSchemas = List<Map<String, dynamic>>.from(learnedMacSchemas ?? const []),
         _customDioProvided = dio != null,
         endpoints = GreenpacketD2Endpoints(overrides: endpointOverrides) {
     final cleanHost = _extractCleanHost(profile.host);
@@ -1036,14 +1047,33 @@ class GreenpacketD2Driver implements RouterDriver {
 
   Future<void> _detectRuntimeCapabilities() async {
     bool nativeQos = false;
-    try {
-      final q = await _request('GET', endpoints['qos_limit'], retryOnAuthFailure: false);
-      final body = q.data?.toString().toLowerCase() ?? '';
-      nativeQos = _isApiSuccess(q) &&
-          !body.contains('not found') &&
-          !body.contains('<html') &&
-          body.isNotEmpty;
-    } catch (_) {}
+    _activeQosEndpoint = null;
+    final qosCandidates = <String>{
+      endpoints['qos_limit'],
+      '/web/v1/setting/network/qos/config',
+      '/web/v1/setting/firewall/qos',
+      '/web/v1/setting/bandwidth/config',
+    }.toList();
+    for (final qPath in qosCandidates) {
+      try {
+        final q = await _request(
+          'GET',
+          qPath,
+          retryOnAuthFailure: false,
+          receiveTimeout: const Duration(seconds: 4),
+        );
+        final body = q.data?.toString().toLowerCase() ?? '';
+        final ok = _isApiSuccess(q) &&
+            !body.contains('not found') &&
+            !body.contains('<html') &&
+            body.isNotEmpty;
+        if (ok) {
+          nativeQos = true;
+          _activeQosEndpoint = qPath;
+          break;
+        }
+      } catch (_) {}
+    }
 
     _telnetAvailable = false;
     if (profile.enableTelnet) {
@@ -1066,6 +1096,7 @@ class GreenpacketD2Driver implements RouterDriver {
           ? FeatureSupport.viaTelnet
           : FeatureSupport.native,
       notes: 'Protocol: ${_protocol.name} • Base: $_activeBaseUrl'
+          '${_activeQosEndpoint != null ? " • QoS: $_activeQosEndpoint" : ""}'
           '${_telnetAvailable ? " • Telnet active" : ""}',
     );
   }
@@ -1115,6 +1146,9 @@ class GreenpacketD2Driver implements RouterDriver {
     _cachedApnStatus = {};
     _cachedWifiLan = {};
     _cachedTrafficPlan = {};
+    _cachedStatistics = {};
+    _activeQosEndpoint = null;
+    _lastMacWriteError = '';
     _lightweightTick = 0;
     _jsSchemaDiscovered = false;
     _discoveredMacHints = {};
@@ -1368,6 +1402,18 @@ class GreenpacketD2Driver implements RouterDriver {
     if (dns1.isEmpty && prev != null) dns1 = prev.primaryDns;
     if (dns2.isEmpty && prev != null) dns2 = prev.secondaryDns;
 
+    int sessionBytes = prev?.sessionBytes ?? 0;
+    if (traffic.isNotEmpty) {
+      final sRx = parseTrafficBytes(traffic['CurrentRecvVolume']);
+      final sTx = parseTrafficBytes(traffic['CurrentTreanVolume']);
+      final sTotal = (sRx > 0 || sTx > 0)
+          ? (sRx + sTx)
+          : parseTrafficBytes(traffic['CurrentVolume']);
+      if (sTotal > 0 && sTotal <= maxSaneTrafficBytes) {
+        sessionBytes = sTotal;
+      }
+    }
+
     final status = RouterStatus(
       isOnline: isOnline,
       modelName: _strVal(
@@ -1412,6 +1458,7 @@ class GreenpacketD2Driver implements RouterDriver {
       upnpEnabled: upnp.isEmpty && prev != null
           ? prev.upnpEnabled
           : _boolVal(upnp, ['UPnPServiceEnable', 'UPnPEnable', 'upnp'], fallback: prev?.upnpEnabled ?? false),
+      sessionBytes: sessionBytes,
     );
 
     if (anyNonEmpty) {
@@ -1607,10 +1654,56 @@ class GreenpacketD2Driver implements RouterDriver {
       }
     }
 
+    // Soft-fetch /web/v1/status/statistics on non-lightweight refreshes to grab per-client counters if firmware exposes them
+    if (!lightweight) {
+      try {
+        final stats = await _softGetMap('/web/v1/status/statistics');
+        if (stats.isNotEmpty) _cachedStatistics = stats;
+      } catch (_) {}
+    }
+    final statsByMac = <String, Map<String, dynamic>>{};
+    final statsByIp = <String, Map<String, dynamic>>{};
+    void indexStats(dynamic node) {
+      if (node is Map) {
+        final m = node.map((k, v) => MapEntry(k.toString(), v));
+        final mac = Formatters.normalizeMac(
+          _strVal(m, ['MacAddress', 'MACAddress', 'Mac', 'mac', 'mac_addr']),
+        );
+        final ip = _strVal(m, ['IpAddress', 'IPAddress', 'Ipv4', 'Ip', 'ip']);
+        final hasMetric = const [
+          'RxBytes',
+          'TxBytes',
+          'RecvBytes',
+          'SendBytes',
+          'BytesSent',
+          'BytesReceived',
+          'RxRate',
+          'TxRate',
+          'LinkRate',
+          'TotalBytes',
+        ].any((k) => m.containsKey(k) && m[k] != null);
+        if (hasMetric) {
+          if (_isValidClientMac(mac)) statsByMac[mac] = m;
+          if (ip.isNotEmpty && ip != '—') statsByIp[ip] = m;
+        }
+        for (final v in m.values) {
+          if (v is Map || v is List) indexStats(v);
+        }
+      } else if (node is List) {
+        for (final el in node) {
+          if (el is Map || el is List) indexStats(el);
+        }
+      }
+    }
+    if (_cachedStatistics.isNotEmpty) {
+      indexStats(_cachedStatistics);
+    }
+
     const rxTrafficKeys = [
       'rx_bytes',
       'RxBytes',
       'RecvBytes',
+      'BytesReceived',
       'DownloadBytes',
       'DownloadTraffic',
       'RxOctets',
@@ -1621,6 +1714,7 @@ class GreenpacketD2Driver implements RouterDriver {
       'tx_bytes',
       'TxBytes',
       'SendBytes',
+      'BytesSent',
       'TreanBytes',
       'UploadBytes',
       'UploadTraffic',
@@ -1657,8 +1751,10 @@ class GreenpacketD2Driver implements RouterDriver {
         if (!_isValidClientMac(mac) || seenMacs.contains(mac)) continue;
         seenMacs.add(mac);
 
+        final rawIp = _strVal(rawMap, ['IpAddress', 'IPAddress', 'Ipv4', 'Ip', 'ip', 'ip_addr']);
+        final statMeta = statsByMac[mac] ?? (rawIp.isNotEmpty ? statsByIp[rawIp] : null) ?? const {};
         final wifiMeta = wifiByMac[mac] ?? const {};
-        final map = {...wifiMeta, ...rawMap};
+        final map = {...statMeta, ...wifiMeta, ...rawMap};
 
         final rawRx = firstPresent(map, rxTrafficKeys);
         final rawTx = firstPresent(map, txTrafficKeys);
@@ -1894,9 +1990,25 @@ class GreenpacketD2Driver implements RouterDriver {
     var wifiMode = MacFilterMode.disabled;
     var rawWifiMode = '';
     final wifiMacsSet = <String>{};
-    final wifiSettings = _extractItemsList(wifiMf['Settings'] ?? wifiMf['Items']);
-    for (final s in wifiSettings) {
-      final wm = s['FilterMode'] ?? s['MacFilterMode'] ?? s['AccessPolicy'] ?? s['AclMode'] ?? s['Mode'];
+    final rawWifiSettings = wifiMf['Settings'];
+    final wifiEntries = <Map<String, dynamic>>[];
+    if (rawWifiSettings is List) {
+      wifiEntries.addAll(_extractItemsList(rawWifiSettings));
+    } else if (rawWifiSettings is Map) {
+      wifiEntries.add(rawWifiSettings.map((k, v) => MapEntry(k.toString(), v)));
+    } else if (wifiMf['Items'] is List) {
+      wifiEntries.addAll(_extractItemsList(wifiMf['Items']));
+    }
+    if (wifiEntries.isEmpty && wifiMf.isNotEmpty) {
+      wifiEntries.add(wifiMf);
+    }
+    for (final s in wifiEntries) {
+      final wm = s['FilterMode'] ??
+          s['MacFilterMode'] ??
+          s['AccessPolicy'] ??
+          s['AclMode'] ??
+          s['Mode'] ??
+          s['Policy'];
       final parsed = _parseMacFilterMode(wm);
       if (parsed != MacFilterMode.disabled && wifiMode == MacFilterMode.disabled) {
         wifiMode = parsed;
@@ -1950,8 +2062,8 @@ class GreenpacketD2Driver implements RouterDriver {
         '$_activeBaseUrl/',
         options: Options(
           headers: _authHeaders(),
-          receiveTimeout: const Duration(seconds: 3),
-          sendTimeout: const Duration(seconds: 3),
+          receiveTimeout: const Duration(seconds: 6),
+          sendTimeout: const Duration(seconds: 4),
           validateStatus: (s) => s != null && s < 500,
         ),
       );
@@ -1967,13 +2079,15 @@ class GreenpacketD2Driver implements RouterDriver {
           continue;
         }
         final path = src.startsWith('/') ? src : '/$src';
-        candidates.add(path);
-        if (candidates.length >= 3) break;
+        if (!candidates.contains(path)) candidates.add(path);
+        if (candidates.length >= 8) break;
       }
 
       const interestingKeys = [
         'MacAddress',
         'MACAddress',
+        'MacAddr',
+        'DeviceMac',
         'Mac',
         'SrcMac',
         'HostName',
@@ -1982,13 +2096,58 @@ class GreenpacketD2Driver implements RouterDriver {
         'Comment',
         'OperateType',
         'FilterMode',
+        'MacFilterMode',
+        'AccessPolicy',
+        'AclMode',
         'Type',
         'IndexList',
         'BlackList',
         'WhiteList',
+        'AccessList',
+        'WlanAccessList',
       ];
       final foundKeys = <String>{};
       final foundVerbs = <String>{};
+      final foundPaths = <String>{};
+      final lazyChunks = <String>[];
+      final pathRe = RegExp(r'/web/v1/setting/[a-zA-Z0-9_/\-]+');
+      final chunkRe = RegExp(
+        r'''["']((?:js/|static/js/)?[a-zA-Z0-9._\-]*?(?:mac|filter|wifi|wlan|firewall|qos|chunk)[a-zA-Z0-9._\-]*\.js(?:\?[^"']*)?)["']''',
+        caseSensitive: false,
+      );
+
+      void scanJs(String js) {
+        for (final needle in [
+          'macblackwhilefilter',
+          'macblackwhileconfig',
+          'macfilterconfig',
+          'wlanaccesslist',
+          'macfilter',
+          'qos',
+        ]) {
+          var idx = js.toLowerCase().indexOf(needle);
+          while (idx >= 0) {
+            final start = (idx - 260).clamp(0, js.length);
+            final end = (idx + 420).clamp(0, js.length);
+            final snippet = js.substring(start, end);
+            final lower = snippet.toLowerCase();
+            for (final verb in ['put', 'post', 'delete']) {
+              if (lower.contains('.$verb(') ||
+                  lower.contains('"$verb"') ||
+                  lower.contains("'$verb'")) {
+                foundVerbs.add(verb);
+              }
+            }
+            for (final k in interestingKeys) {
+              if (snippet.contains(k)) foundKeys.add(k);
+            }
+            for (final pm in pathRe.allMatches(snippet)) {
+              foundPaths.add(pm.group(0)!);
+            }
+            idx = js.toLowerCase().indexOf(needle, idx + needle.length);
+          }
+        }
+      }
 
       for (final path in candidates) {
         try {
@@ -1996,46 +2155,58 @@ class GreenpacketD2Driver implements RouterDriver {
             '$_activeBaseUrl$path',
             options: Options(
               headers: _authHeaders(),
-              receiveTimeout: const Duration(seconds: 3),
-              sendTimeout: const Duration(seconds: 3),
+              receiveTimeout: const Duration(seconds: 8),
+              sendTimeout: const Duration(seconds: 4),
               validateStatus: (s) => s != null && s < 500,
             ),
           );
           final js = jsRes.data?.toString() ?? '';
           if (js.isEmpty) continue;
-          for (final needle in ['macblackwhilefilter', 'macblackwhileconfig', 'macfilterconfig']) {
-            var idx = js.indexOf(needle);
-            while (idx >= 0) {
-              final start = (idx - 220).clamp(0, js.length);
-              final end = (idx + 380).clamp(0, js.length);
-              final snippet = js.substring(start, end);
-              final lower = snippet.toLowerCase();
-              for (final verb in ['put', 'post', 'delete']) {
-                if (lower.contains('.$verb(') || lower.contains('"$verb"') || lower.contains("'$verb'")) {
-                  foundVerbs.add(verb);
-                }
+          scanJs(js);
+          if (lazyChunks.length < 4) {
+            for (final cm in chunkRe.allMatches(js)) {
+              final rawChunk = cm.group(1) ?? '';
+              if (rawChunk.isEmpty) continue;
+              final chunkPath = rawChunk.startsWith('/') ? rawChunk : '/$rawChunk';
+              if (!candidates.contains(chunkPath) && !lazyChunks.contains(chunkPath)) {
+                lazyChunks.add(chunkPath);
+                if (lazyChunks.length >= 4) break;
               }
-              for (final k in interestingKeys) {
-                if (snippet.contains(k)) foundKeys.add(k);
-              }
-              idx = js.indexOf(needle, idx + needle.length);
             }
           }
+        } catch (_) {}
+      }
+
+      for (final chunkPath in lazyChunks) {
+        try {
+          final cRes = await _dio.get<dynamic>(
+            '$_activeBaseUrl$chunkPath',
+            options: Options(
+              headers: _authHeaders(),
+              receiveTimeout: const Duration(seconds: 5),
+              sendTimeout: const Duration(seconds: 4),
+              validateStatus: (s) => s != null && s < 500,
+            ),
+          );
+          final js = cRes.data?.toString() ?? '';
+          if (js.isNotEmpty) scanJs(js);
         } catch (_) {}
       }
 
       _discoveredMacHints = {
         'keys': foundKeys.toList(),
         'verbs': foundVerbs.toList(),
+        'paths': foundPaths.toList(),
       };
-      if (foundKeys.isNotEmpty || foundVerbs.isNotEmpty) {
+      if (foundKeys.isNotEmpty || foundVerbs.isNotEmpty || foundPaths.isNotEmpty) {
         _recordLog(
           method: 'SCHEMA',
           path: 'mac-filter-js',
           statusCode: 200,
           durationMs: 0,
           success: true,
-          snippet: 'verbs=${foundVerbs.join(",")} keys=${foundKeys.join(",")}',
+          snippet:
+              'verbs=${foundVerbs.join(",")} keys=${foundKeys.join(",")} paths=${foundPaths.join(",")}',
         );
       }
     } catch (_) {}
@@ -2134,6 +2305,198 @@ class GreenpacketD2Driver implements RouterDriver {
     };
   }
 
+  String _formatMacForHint(String macUpper, String? caseHint) {
+    final lower = macUpper.toLowerCase();
+    switch (caseHint) {
+      case 'upper':
+        return macUpper;
+      case 'hyphen':
+        return lower.replaceAll(':', '-');
+      case 'hyphen_upper':
+        return macUpper.replaceAll(':', '-');
+      default:
+        return lower;
+    }
+  }
+
+  dynamic _substituteMacTemplate(dynamic node, String macValue, String label) {
+    if (node is String) {
+      if (node == '{{MAC}}') return macValue;
+      if (node == '{{LABEL}}') return label;
+      return node.replaceAll('{{MAC}}', macValue).replaceAll('{{LABEL}}', label);
+    }
+    if (node is List) {
+      return node.map((e) => _substituteMacTemplate(e, macValue, label)).toList();
+    }
+    if (node is Map) {
+      return node.map(
+        (k, v) => MapEntry(k.toString(), _substituteMacTemplate(v, macValue, label)),
+      );
+    }
+    return node;
+  }
+
+  bool _containsMacPlaceholder(dynamic node) {
+    if (node is String) return node.contains('{{MAC}}');
+    if (node is List) return node.any(_containsMacPlaceholder);
+    if (node is Map) return node.values.any(_containsMacPlaceholder);
+    return false;
+  }
+
+  bool _isLearnedModeKey(String key) =>
+      key == 'FilterMode' ||
+      key == 'FwMacFilterMode' ||
+      key == 'MacFilterMode' ||
+      key == 'AccessPolicy';
+
+  dynamic _expandLearnedNode(
+    dynamic node,
+    List<String> formattedMacs,
+    List<String> cleanMacs,
+    Map<String, String> macLabels,
+    String modeHint,
+  ) {
+    String labelFor(String mac) {
+      final raw = (macLabels[mac] ?? '').trim();
+      return raw.isEmpty ? 'Device' : raw;
+    }
+
+    if (node is List) {
+      if (node.any((e) => e is String && e.contains('{{MAC}}'))) {
+        return List<String>.from(formattedMacs);
+      }
+      if (node.isNotEmpty &&
+          node.first is Map &&
+          (node.first as Map).values.any((v) => v is String && v.contains('{{MAC}}'))) {
+        return List.generate(cleanMacs.length, (i) {
+          final filled = _substituteMacTemplate(
+            node.first,
+            formattedMacs[i],
+            labelFor(cleanMacs[i]),
+          );
+          if (filled is Map) {
+            final map = filled.map((k, v) => MapEntry(k.toString(), v));
+            for (final k in map.keys.toList()) {
+              if (_isLearnedModeKey(k)) map[k] = modeHint;
+            }
+            return map;
+          }
+          return filled;
+        });
+      }
+      return node
+          .map((e) => _expandLearnedNode(e, formattedMacs, cleanMacs, macLabels, modeHint))
+          .toList();
+    }
+    if (node is Map) {
+      final out = <String, dynamic>{};
+      node.forEach((k, v) {
+        final key = k.toString();
+        if (_isLearnedModeKey(key)) {
+          out[key] = modeHint;
+        } else {
+          out[key] = _expandLearnedNode(v, formattedMacs, cleanMacs, macLabels, modeHint);
+        }
+      });
+      return out;
+    }
+    if (node is String) {
+      return _substituteMacTemplate(node, formattedMacs.first, labelFor(cleanMacs.first));
+    }
+    return node;
+  }
+
+  Future<(bool, String)> _tryLearnedMacSchemas(
+    MacFilterMode mode,
+    List<String> cleanMacs,
+    Map<String, String> macLabels,
+  ) async {
+    if (_learnedMacSchemas.isEmpty || cleanMacs.isEmpty) return (false, '');
+    final targetSet = cleanMacs.toSet();
+    final modeHint = switch (mode) {
+      MacFilterMode.disabled => 'Disable',
+      MacFilterMode.blacklist => 'BlackList',
+      MacFilterMode.whitelist => 'WhiteList',
+    };
+
+    for (final schema in _learnedMacSchemas) {
+      final url = (schema['url'] ?? '').toString().trim();
+      final method = (schema['method'] ?? 'POST').toString().trim().toUpperCase();
+      final caseHint = schema['macCase']?.toString();
+      final bodyTemplate = schema['bodyTemplate'];
+      if (url.isEmpty || bodyTemplate == null) continue;
+      if (method == 'DELETE') continue;
+
+      final formattedMacs = cleanMacs.map((m) => _formatMacForHint(m, caseHint)).toList();
+      final hasNestedListPlaceholder = bodyTemplate is Map &&
+          (bodyTemplate['Items'] is List ||
+              bodyTemplate['Settings'] is List ||
+              bodyTemplate.values.any((v) => v is List && _containsMacPlaceholder(v)));
+      try {
+        if (hasNestedListPlaceholder) {
+          final filled = _expandLearnedNode(
+            bodyTemplate,
+            formattedMacs,
+            cleanMacs,
+            macLabels,
+            modeHint,
+          );
+          final res = await _request(
+            method,
+            url,
+            data: filled,
+            contentType: 'application/json',
+            receiveTimeout: const Duration(seconds: 15),
+          );
+          if (!_isApiSuccess(res)) {
+            _lastMacWriteError = _extractApiError(res);
+          }
+        } else {
+          for (final m in cleanMacs) {
+            final rawLabel = (macLabels[m] ?? '').trim();
+            final label = rawLabel.isEmpty ? 'Device' : rawLabel;
+            final filled = _substituteMacTemplate(
+              bodyTemplate,
+              _formatMacForHint(m, caseHint),
+              label,
+            );
+            if (filled is Map) {
+              if (filled.containsKey('FilterMode')) filled['FilterMode'] = modeHint;
+              if (filled.containsKey('FwMacFilterMode')) filled['FwMacFilterMode'] = modeHint;
+            }
+            final res = await _request(
+              method,
+              url,
+              data: filled,
+              contentType: 'application/json',
+              receiveTimeout: const Duration(seconds: 15),
+            );
+            if (!_isApiSuccess(res)) {
+              _lastMacWriteError = _extractApiError(res);
+            }
+          }
+        }
+
+        // Verify via GET against both firewall and Wi-Fi endpoints
+        final (_, _, fwAfter) = await _readFirewallMacList();
+        if (_macListsMatch(fwAfter, targetSet)) {
+          await _setFirewallMacMode(mode);
+          return (true, 'learned-fw');
+        }
+        final wifiCheck = await _softGetMap(endpoints['wifi_mac_filter']);
+        final wifiMacs = _extractMacsFromAny(
+          wifiCheck['Settings'] ?? wifiCheck['Items'] ?? [wifiCheck],
+        );
+        if (_macListsMatch(wifiMacs, targetSet)) {
+          return (true, 'learned-wifi');
+        }
+      } catch (e) {
+        _lastMacWriteError = e.toString();
+      }
+    }
+    return (false, '');
+  }
+
   Future<bool> _syncFirewallMacListVerified(
     List<String> cleanMacs,
     Map<String, String> macLabels,
@@ -2145,37 +2508,58 @@ class GreenpacketD2Driver implements RouterDriver {
 
     final firstTemplate = existingItems.isNotEmpty ? existingItems.first : null;
 
-    // Strategy 1 & 2: Full-list POST then PUT (lowercase first, then uppercase)
-    for (final verb in ['POST', 'PUT']) {
-      for (final lower in [false, true]) {
-        final newItems = cleanMacs
-            .map(
-              (m) => _buildFirewallMacItem(
-                m,
-                lowercase: lower,
-                label: macLabels[m] ?? '',
-                activeRawMode: activeRawMode,
-                template: firstTemplate,
-              ),
-            )
-            .toList();
-        try {
-          final res = await _request(
-            verb,
-            endpoints['mac_filter'],
-            data: {...currentList, 'Items': newItems},
-            contentType: 'application/json',
-            receiveTimeout: const Duration(seconds: 15),
-          );
-          if (_isApiSuccess(res)) {
-            final (_, _, afterMacs) = await _readFirewallMacList();
-            if (_macListsMatch(afterMacs, targetSet)) return true;
-          }
-        } catch (_) {}
+    // Strategy 1 & 2: Full-list POST then PUT (keeps standard Items wrapper FIRST)
+    final fullListConfigs = <({String verb, bool lower, bool minimal, bool withDesc, bool withHost})>[
+      (verb: 'POST', lower: false, minimal: false, withDesc: false, withHost: false),
+      (verb: 'POST', lower: true, minimal: true, withDesc: false, withHost: false),
+      (verb: 'POST', lower: false, minimal: true, withDesc: false, withHost: false),
+      (verb: 'POST', lower: true, minimal: true, withDesc: true, withHost: false),
+      (verb: 'POST', lower: true, minimal: true, withDesc: false, withHost: true),
+      (verb: 'POST', lower: true, minimal: false, withDesc: false, withHost: false),
+      (verb: 'PUT', lower: true, minimal: true, withDesc: false, withHost: false),
+      (verb: 'PUT', lower: false, minimal: false, withDesc: false, withHost: false),
+    ];
+
+    for (final cfg in fullListConfigs) {
+      final newItems = cleanMacs.map((m) {
+        final macVal = cfg.lower ? m.toLowerCase() : m;
+        final safeLabel = (macLabels[m] ?? '').trim().isEmpty ? 'Device' : macLabels[m]!.trim();
+        if (cfg.minimal) {
+          return <String, dynamic>{
+            'MacAddress': macVal,
+            if (cfg.withDesc) 'Description': safeLabel,
+            if (cfg.withHost) 'HostName': safeLabel,
+          };
+        }
+        return _buildFirewallMacItem(
+          m,
+          lowercase: cfg.lower,
+          label: macLabels[m] ?? '',
+          activeRawMode: activeRawMode,
+          template: firstTemplate,
+        );
+      }).toList();
+      try {
+        final res = await _request(
+          cfg.verb,
+          endpoints['mac_filter'],
+          data: {...currentList, 'Items': newItems},
+          contentType: 'application/json',
+          receiveTimeout: const Duration(seconds: 15),
+        );
+        if (_isApiSuccess(res)) {
+          final (_, _, afterMacs) = await _readFirewallMacList();
+          if (_macListsMatch(afterMacs, targetSet)) return true;
+        } else {
+          final err = _extractApiError(res);
+          if (err.isNotEmpty) _lastMacWriteError = err;
+        }
+      } catch (e) {
+        _lastMacWriteError = e.toString();
       }
     }
 
-    // Strategy 3: Per-item REST CRUD (DELETE removed + POST/PUT added with live GET verification)
+    // Strategy 3: Per-item REST CRUD (DELETE removed + clean minimal POST/PUT added with live GET verification)
     var latest = await _readFirewallMacList();
     final toRemove = latest.$3.where((m) => !targetSet.contains(m)).toList();
     int? winningDelVariant;
@@ -2187,13 +2571,14 @@ class GreenpacketD2Driver implements RouterDriver {
           );
       final idxVal = matchingItem?['Index'] ?? matchingItem?['Id'] ?? matchingItem?['index'];
       final remLower = remMac.toLowerCase();
-      final delPayloads = <(String, Map<String, dynamic>)>[
-        if (idxVal != null) ('DELETE', {'Index': idxVal}),
-        if (idxVal != null) ('DELETE', {'IndexList': [idxVal]}),
-        ('DELETE', {'MacAddress': remLower}),
-        ('DELETE', {'MacAddress': remMac}),
-        ('POST', {'OperateType': 'delete', 'MacAddress': remLower, if (idxVal != null) 'Index': idxVal}),
-        ('POST', {'OperateType': 'delete', 'MacAddress': remMac, if (idxVal != null) 'Index': idxVal}),
+      final delPayloads = <(String, String, Map<String, dynamic>)>[
+        if (idxVal != null) ('DELETE', endpoints['mac_filter'], {'Index': idxVal}),
+        if (idxVal != null) ('DELETE', endpoints['mac_filter'], {'IndexList': [idxVal]}),
+        ('DELETE', endpoints['mac_filter'], {'MacAddress': remLower}),
+        ('DELETE', endpoints['mac_filter'], {'MacAddress': remMac}),
+        ('POST', endpoints['mac_filter'], {'OperateType': 'delete', 'MacAddress': remLower, 'Index': ?idxVal}),
+        ('POST', endpoints['mac_filter'], {'OperateType': 'delete', 'MacAddress': remMac, 'Index': ?idxVal}),
+        ('POST', '${endpoints['mac_filter']}?OperateType=delete', {'MacAddress': remLower}),
       ];
 
       final order = winningDelVariant != null && winningDelVariant < delPayloads.length
@@ -2201,12 +2586,12 @@ class GreenpacketD2Driver implements RouterDriver {
           : List.generate(delPayloads.length, (i) => i);
 
       for (final vi in order) {
-        final pair = delPayloads[vi];
+        final triple = delPayloads[vi];
         try {
           final r = await _request(
-            pair.$1,
-            endpoints['mac_filter'],
-            data: pair.$2,
+            triple.$1,
+            triple.$2,
+            data: triple.$3,
             contentType: 'application/json',
             receiveTimeout: const Duration(seconds: 15),
           );
@@ -2225,17 +2610,42 @@ class GreenpacketD2Driver implements RouterDriver {
     latest = await _readFirewallMacList();
     final toAdd = cleanMacs.where((m) => !latest.$3.contains(m)).toList();
 
+    final hintedKeys = (_discoveredMacHints['keys'] is List)
+        ? (_discoveredMacHints['keys'] as List).map((e) => e.toString()).toList()
+        : const <String>[];
+
     for (final addMac in toAdd) {
       final mLower = addMac.toLowerCase();
-      final label = macLabels[addMac] ?? '';
-      final variants = <(String, Map<String, dynamic>)>[
+      final mHyphen = mLower.replaceAll(':', '-');
+      final rawLabel = (macLabels[addMac] ?? '').trim();
+      final safeLabel = rawLabel.isEmpty ? 'Device' : rawLabel;
+
+      final variants = <(String, String, Map<String, dynamic>)>[
+        // Prioritize any JS-discovered MAC key
+        for (final hk in ['Mac', 'SrcMac', 'MacAddr', 'MACAddress', 'DeviceMac'])
+          if (hintedKeys.contains(hk)) ('POST', endpoints['mac_filter'], {hk: mLower}),
+        // Clean minimal payloads first (strict embedded json-c parsers reject unknown keys/empty strings)
+        ('POST', endpoints['mac_filter'], {'MacAddress': mLower}),
+        ('POST', endpoints['mac_filter'], {'MacAddress': addMac}),
+        ('POST', endpoints['mac_filter'], {'MacAddress': mLower, 'Description': safeLabel}),
+        ('POST', endpoints['mac_filter'], {'MacAddress': mLower, 'HostName': safeLabel}),
+        ('POST', endpoints['mac_filter'], {'MacAddress': mHyphen}),
+        ('POST', endpoints['mac_filter'], {'OperateType': 'add', 'MacAddress': mLower}),
+        ('POST', endpoints['mac_filter'], {'OperateType': 1, 'MacAddress': mLower}),
+        ('POST', endpoints['mac_filter'], {'Mac': mLower}),
+        ('POST', endpoints['mac_filter'], {'SrcMac': mLower}),
+        ('POST', endpoints['mac_filter'], {'MacAddr': mLower}),
+        ('POST', '${endpoints['mac_filter']}?OperateType=add', {'MacAddress': mLower}),
+        ('POST', '${endpoints['mac_filter']}?OperateType=1', {'MacAddress': mLower}),
+        // Rich payloads (POST/PUT)
         (
           'POST',
+          endpoints['mac_filter'],
           {
             'MacAddress': mLower,
-            'Description': label,
-            'DeviceName': label,
-            'HostName': label,
+            'Description': safeLabel,
+            'DeviceName': safeLabel,
+            'HostName': safeLabel,
             'Status': 'Enable',
             'Enable': 1,
             if (activeRawMode.isNotEmpty) 'FilterMode': activeRawMode,
@@ -2243,24 +2653,26 @@ class GreenpacketD2Driver implements RouterDriver {
         ),
         (
           'POST',
+          endpoints['mac_filter'],
           {
             'OperateType': 'add',
             'MacAddress': mLower,
-            'Description': label,
-            'HostName': label,
+            'Description': safeLabel,
+            'HostName': safeLabel,
             'Status': 'Enable',
             'Enable': 1,
           },
         ),
         (
           'POST',
+          endpoints['mac_filter'],
           {
             'OperateType': 'add',
             'Items': [
               {
                 'MacAddress': mLower,
-                'Description': label,
-                'HostName': label,
+                'Description': safeLabel,
+                'HostName': safeLabel,
                 'Status': 'Enable',
                 'Enable': 1,
               },
@@ -2269,22 +2681,25 @@ class GreenpacketD2Driver implements RouterDriver {
         ),
         (
           'POST',
+          endpoints['mac_filter'],
           {
             'MacAddress': addMac,
             'Mac': mLower,
-            'Name': label,
-            'Comment': label,
-            'Description': label,
+            'Name': safeLabel,
+            'Comment': safeLabel,
+            'Description': safeLabel,
             'Status': 'Enable',
           },
         ),
+        ('PUT', endpoints['mac_filter'], {'MacAddress': mLower}),
         (
           'PUT',
+          endpoints['mac_filter'],
           {
             'MacAddress': mLower,
-            'Description': label,
-            'DeviceName': label,
-            'HostName': label,
+            'Description': safeLabel,
+            'DeviceName': safeLabel,
+            'HostName': safeLabel,
             'Status': 'Enable',
             'Enable': 1,
             if (activeRawMode.isNotEmpty) 'FilterMode': activeRawMode,
@@ -2300,12 +2715,12 @@ class GreenpacketD2Driver implements RouterDriver {
           : List.generate(variants.length, (i) => i);
 
       for (final vi in order) {
-        final pair = variants[vi];
+        final triple = variants[vi];
         try {
           final r = await _request(
-            pair.$1,
-            endpoints['mac_filter'],
-            data: pair.$2,
+            triple.$1,
+            triple.$2,
+            data: triple.$3,
             contentType: 'application/json',
             receiveTimeout: const Duration(seconds: 15),
           );
@@ -2316,8 +2731,13 @@ class GreenpacketD2Driver implements RouterDriver {
               latest = check;
               break;
             }
+          } else {
+            final err = _extractApiError(r);
+            if (err.isNotEmpty) _lastMacWriteError = err;
           }
-        } catch (_) {}
+        } catch (e) {
+          _lastMacWriteError = e.toString();
+        }
       }
     }
 
@@ -2330,23 +2750,33 @@ class GreenpacketD2Driver implements RouterDriver {
     List<String> cleanMacs,
     Map<String, String> macLabels,
   ) async {
-    final wifiMf = await _softGetMap(endpoints['wifi_mac_filter']);
-    final rawSettings = wifiMf['Settings'];
-    if (rawSettings is! List || rawSettings.isEmpty) {
-      return (false, '', const <String>[]);
+    Map<String, dynamic> wifiMf = {};
+    try {
+      final res = await _request(
+        'GET',
+        endpoints['wifi_mac_filter'],
+        receiveTimeout: const Duration(seconds: 10),
+      );
+      if (res.statusCode == 200) wifiMf = _parseMap(res.data);
+    } catch (e) {
+      _lastMacWriteError = e.toString();
     }
 
-    final firstMap = rawSettings.whereType<Map>().isNotEmpty
-        ? rawSettings.whereType<Map>().first.map((k, v) => MapEntry(k.toString(), v))
-        : <String, dynamic>{};
-    final observedKeys = firstMap.keys.toList();
+    final rawSettings = wifiMf['Settings'];
+    final observedKeys = <String>[
+      if (wifiMf.isEmpty)
+        'empty-response'
+      else
+        'top:${wifiMf.keys.join(",")}',
+      'Settings:${rawSettings == null ? "null" : (rawSettings is List ? "List(${rawSettings.length})" : (rawSettings is Map ? "Map(${rawSettings.keys.join(",")})" : rawSettings.runtimeType.toString()))}',
+    ];
 
     final modeKeyRe = RegExp(
       r'(mac.?filter|filter.?mode|access.?policy|acl.?mode|^mode$|^policy$|^status$)',
       caseSensitive: false,
     );
     final listKeyRe = RegExp(
-      r'(mac.*list|filter.*list|acl.*list|^items$|^macs$)',
+      r'(mac.*list|filter.*list|acl.*list|access.*list|^items$|^macs$)',
       caseSensitive: false,
     );
 
@@ -2362,106 +2792,284 @@ class GreenpacketD2Driver implements RouterDriver {
     String detectListKey(Map<String, dynamic> im) {
       if (mode == MacFilterMode.blacklist) {
         for (final k in im.keys) {
-          if (k.toLowerCase().contains('black') && im[k] is List) return k;
+          if (k.toLowerCase().contains('black') && (im[k] is List || im[k] is String)) {
+            return k;
+          }
         }
       } else if (mode == MacFilterMode.whitelist) {
         for (final k in im.keys) {
-          if (k.toLowerCase().contains('white') && im[k] is List) return k;
+          if (k.toLowerCase().contains('white') && (im[k] is List || im[k] is String)) {
+            return k;
+          }
         }
       }
       for (final k in im.keys) {
-        if (listKeyRe.hasMatch(k) && im[k] is List) return k;
+        if (listKeyRe.hasMatch(k) && (im[k] is List || im[k] is String)) {
+          return k;
+        }
       }
       return 'MacList';
     }
 
-    final wifiModeKey = detectModeKey(firstMap);
-    final rawWifiMode = firstMap[wifiModeKey];
     final targetSet = cleanMacs.toSet();
 
-    for (final verb in ['POST', 'PUT']) {
-      for (final candidate in _macModeCandidates(mode, rawWifiMode)) {
-        for (final lower in [true, false]) {
-          final updatedSettings = rawSettings.map((entry) {
-            if (entry is! Map) return entry;
-            final im = entry.map((k, v) => MapEntry(k.toString(), v));
-            final mKey = detectModeKey(im);
-            final lKey = detectListKey(im);
-            im[mKey] = candidate;
+    // Shape A: Settings is non-empty List of band/SSID objects
+    if (rawSettings is List && rawSettings.isNotEmpty) {
+      final firstMap = rawSettings.whereType<Map>().isNotEmpty
+          ? rawSettings.whereType<Map>().first.map((k, v) => MapEntry(k.toString(), v))
+          : <String, dynamic>{};
+      final richKeys = [...observedKeys, ...firstMap.keys];
+      final wifiModeKey = detectModeKey(firstMap);
+      final rawWifiMode = firstMap[wifiModeKey];
 
-            final existingSub = im[lKey];
-            final usesMapItems = existingSub is List &&
-                existingSub.isNotEmpty &&
-                existingSub.first is Map;
-            if (usesMapItems) {
-              final subTemplate = (existingSub.first as Map)
-                  .map((k, v) => MapEntry(k.toString(), v));
-              im[lKey] = cleanMacs
-                  .map(
-                    (m) => _buildFirewallMacItem(
-                      m,
-                      lowercase: lower,
-                      label: macLabels[m] ?? '',
-                      template: subTemplate,
-                    ),
-                  )
-                  .toList();
-            } else {
-              im[lKey] = cleanMacs.map((m) => lower ? m.toLowerCase() : m).toList();
+      for (final verb in ['POST', 'PUT']) {
+        for (final candidate in _macModeCandidates(mode, rawWifiMode)) {
+          for (final lower in [true, false]) {
+            final updatedSettings = rawSettings.map((entry) {
+              if (entry is! Map) return entry;
+              final im = entry.map((k, v) => MapEntry(k.toString(), v));
+              final mKey = detectModeKey(im);
+              final lKey = detectListKey(im);
+              im[mKey] = candidate;
+
+              final existingSub = im[lKey];
+              final usesMapItems = existingSub is List &&
+                  existingSub.isNotEmpty &&
+                  existingSub.first is Map;
+              if (usesMapItems) {
+                final subTemplate = (existingSub.first as Map)
+                    .map((k, v) => MapEntry(k.toString(), v));
+                im[lKey] = cleanMacs
+                    .map(
+                      (m) => _buildFirewallMacItem(
+                        m,
+                        lowercase: lower,
+                        label: macLabels[m] ?? '',
+                        template: subTemplate,
+                      ),
+                    )
+                    .toList();
+              } else if (existingSub is String && existingSub.contains(RegExp(r'[,;]'))) {
+                final sep = existingSub.contains(';') ? ';' : ',';
+                im[lKey] = cleanMacs.map((m) => lower ? m.toLowerCase() : m).join(sep);
+              } else {
+                im[lKey] = cleanMacs.map((m) => lower ? m.toLowerCase() : m).toList();
+              }
+              return im;
+            }).toList();
+
+            try {
+              final wRes = await _request(
+                verb,
+                endpoints['wifi_mac_filter'],
+                data: {...wifiMf, 'Settings': updatedSettings},
+                contentType: 'application/json',
+                receiveTimeout: const Duration(seconds: 15),
+              );
+              if (_isApiSuccess(wRes)) {
+                final verifyMap = await _softGetMap(endpoints['wifi_mac_filter']);
+                final vSettings = _extractItemsList(verifyMap['Settings'] ?? verifyMap['Items']);
+                if (vSettings.isEmpty) {
+                  return (true, candidate.toString(), richKeys);
+                }
+                final vFirst = vSettings.first;
+                final vMode = _parseMacFilterMode(vFirst[detectModeKey(vFirst)]);
+                final rawVList = vFirst[detectListKey(vFirst)];
+                final vMacs = rawVList is String
+                    ? rawVList
+                        .split(RegExp(r'[,;\s]+'))
+                        .map(Formatters.normalizeMac)
+                        .where(_isValidClientMac)
+                        .toList()
+                    : _extractMacsFromAny(rawVList);
+                if (vMode == mode &&
+                    (mode == MacFilterMode.disabled || _macListsMatch(vMacs, targetSet))) {
+                  return (true, candidate.toString(), richKeys);
+                }
+              } else {
+                final err = _extractApiError(wRes);
+                if (err.isNotEmpty) _lastMacWriteError = err;
+              }
+            } catch (e) {
+              _lastMacWriteError = e.toString();
             }
-            return im;
-          }).toList();
+          }
+        }
+      }
 
+      // Anti-lockout guard on Wi-Fi whitelist
+      if (mode == MacFilterMode.whitelist && cleanMacs.isNotEmpty) {
+        final after = await _softGetMap(endpoints['wifi_mac_filter']);
+        final aSettings = _extractItemsList(after['Settings'] ?? after['Items']);
+        if (aSettings.isNotEmpty) {
+          final aFirst = aSettings.first;
+          final aMode = _parseMacFilterMode(aFirst[detectModeKey(aFirst)]);
+          final aMacs = _extractMacsFromAny(aFirst[detectListKey(aFirst)]);
+          if (aMode == MacFilterMode.whitelist && aMacs.isEmpty) {
+            final disableCand = _macModeCandidates(MacFilterMode.disabled, rawWifiMode).first;
+            final reverted = rawSettings.map((entry) {
+              if (entry is! Map) return entry;
+              final im = entry.map((k, v) => MapEntry(k.toString(), v));
+              im[detectModeKey(im)] = disableCand;
+              return im;
+            }).toList();
+            try {
+              await _request(
+                'POST',
+                endpoints['wifi_mac_filter'],
+                data: {...after, 'Settings': reverted},
+                contentType: 'application/json',
+                receiveTimeout: const Duration(seconds: 15),
+              );
+            } catch (_) {}
+          }
+        }
+      }
+      return (false, '', richKeys);
+    }
+
+    // Shape B: Settings is a Map
+    if (rawSettings is Map) {
+      final sMap = rawSettings.map((k, v) => MapEntry(k.toString(), v));
+      final mKey = detectModeKey(sMap);
+      final lKey = detectListKey(sMap);
+      final rawWifiMode = sMap[mKey];
+
+      for (final verb in ['POST', 'PUT']) {
+        for (final candidate in _macModeCandidates(mode, rawWifiMode)) {
+          final copy = Map<String, dynamic>.from(sMap);
+          copy[mKey] = candidate;
+          copy[lKey] = cleanMacs.map((m) => m.toLowerCase()).toList();
           try {
             final wRes = await _request(
               verb,
               endpoints['wifi_mac_filter'],
-              data: {...wifiMf, 'Settings': updatedSettings},
+              data: {...wifiMf, 'Settings': copy},
               contentType: 'application/json',
               receiveTimeout: const Duration(seconds: 15),
             );
             if (_isApiSuccess(wRes)) {
               final verifyMap = await _softGetMap(endpoints['wifi_mac_filter']);
-              final vSettings = _extractItemsList(verifyMap['Settings'] ?? verifyMap['Items']);
-              if (vSettings.isEmpty) {
-                return (true, candidate.toString(), observedKeys);
-              }
-              final vFirst = vSettings.first;
-              final vMode = _parseMacFilterMode(vFirst[detectModeKey(vFirst)]);
-              final vMacs = _extractMacsFromAny([vFirst[detectListKey(vFirst)]]);
-              if (vMode == mode && (mode == MacFilterMode.disabled || _macListsMatch(vMacs, targetSet))) {
+              final vRaw = verifyMap['Settings'];
+              final vMap = vRaw is Map
+                  ? vRaw.map((k, v) => MapEntry(k.toString(), v))
+                  : verifyMap;
+              final vMode = _parseMacFilterMode(vMap[mKey]);
+              final vMacs = _extractMacsFromAny(vMap[lKey] ?? [vMap]);
+              if (vMode == mode &&
+                  (mode == MacFilterMode.disabled || _macListsMatch(vMacs, targetSet))) {
                 return (true, candidate.toString(), observedKeys);
               }
             }
           } catch (_) {}
         }
       }
+      return (false, '', observedKeys);
     }
 
-    // Anti-lockout guard on Wi-Fi whitelist
-    if (mode == MacFilterMode.whitelist && cleanMacs.isNotEmpty) {
-      final after = await _softGetMap(endpoints['wifi_mac_filter']);
-      final aSettings = _extractItemsList(after['Settings'] ?? after['Items']);
-      if (aSettings.isNotEmpty) {
-        final aFirst = aSettings.first;
-        final aMode = _parseMacFilterMode(aFirst[detectModeKey(aFirst)]);
-        final aMacs = _extractMacsFromAny([aFirst[detectListKey(aFirst)]]);
-        if (aMode == MacFilterMode.whitelist && aMacs.isEmpty) {
-          final disableCand = _macModeCandidates(MacFilterMode.disabled, rawWifiMode).first;
-          final reverted = rawSettings.map((entry) {
-            if (entry is! Map) return entry;
-            final im = entry.map((k, v) => MapEntry(k.toString(), v));
-            im[detectModeKey(im)] = disableCand;
-            return im;
-          }).toList();
+    // Shape C: Settings is empty List [] (common when WLAN Access List has 0 saved rules)
+    if (rawSettings is List && rawSettings.isEmpty) {
+      final bands = <String>['2.4G', '5G'];
+      try {
+        final wc = await _softGetMap(endpoints['wifi_config']);
+        final ws = _extractItemsList(wc['Settings'] ?? wc['Items']);
+        final foundBands = ws
+            .map((e) => (e['Band'] ?? e['WifiBand'] ?? '').toString().trim())
+            .where((b) => b.isNotEmpty)
+            .toSet()
+            .toList();
+        if (foundBands.isNotEmpty) {
+          bands
+            ..clear()
+            ..addAll(foundBands);
+        }
+      } catch (_) {}
+
+      final synthPayloads = <Map<String, dynamic>>[];
+      for (final candidate in _macModeCandidates(mode, 'Disable').take(3)) {
+        synthPayloads.add({
+          ...wifiMf,
+          'Settings': bands
+              .map(
+                (b) => {
+                  'Band': b,
+                  'FilterMode': candidate,
+                  'MacList': cleanMacs.map((m) => m.toLowerCase()).toList(),
+                },
+              )
+              .toList(),
+        });
+        if (cleanMacs.isNotEmpty) {
+          synthPayloads.add({
+            ...wifiMf,
+            'Settings': cleanMacs
+                .map(
+                  (m) => {
+                    'MacAddress': m.toLowerCase(),
+                    'Status': 'Enable',
+                    'FilterMode': candidate,
+                    'Description':
+                        (macLabels[m] ?? '').trim().isEmpty ? 'Device' : macLabels[m]!.trim(),
+                  },
+                )
+                .toList(),
+          });
+        }
+      }
+
+      for (final payload in synthPayloads) {
+        try {
+          final wRes = await _request(
+            'POST',
+            endpoints['wifi_mac_filter'],
+            data: payload,
+            contentType: 'application/json',
+            receiveTimeout: const Duration(seconds: 15),
+          );
+          if (_isApiSuccess(wRes)) {
+            final verifyMap = await _softGetMap(endpoints['wifi_mac_filter']);
+            final vMacs = _extractMacsFromAny(verifyMap['Settings'] ?? verifyMap['Items']);
+            if (mode == MacFilterMode.disabled || _macListsMatch(vMacs, targetSet)) {
+              return (true, mode.name, observedKeys);
+            }
+          } else {
+            final err = _extractApiError(wRes);
+            if (err.isNotEmpty) _lastMacWriteError = err;
+          }
+        } catch (e) {
+          _lastMacWriteError = e.toString();
+        }
+      }
+      return (false, '', observedKeys);
+    }
+
+    // Shape D: Top-level mode/list keys directly inside wifiMf (when Settings absent)
+    if (wifiMf.isNotEmpty) {
+      final mKey = detectModeKey(wifiMf);
+      final lKey = detectListKey(wifiMf);
+      final rawWifiMode = wifiMf[mKey];
+      for (final verb in ['POST', 'PUT']) {
+        for (final candidate in _macModeCandidates(mode, rawWifiMode).take(3)) {
+          final copy = Map<String, dynamic>.from(wifiMf);
+          copy[mKey] = candidate;
+          copy[lKey] = cleanMacs.map((m) => m.toLowerCase()).toList();
           try {
-            await _request(
-              'POST',
+            final wRes = await _request(
+              verb,
               endpoints['wifi_mac_filter'],
-              data: {...after, 'Settings': reverted},
+              data: copy,
               contentType: 'application/json',
               receiveTimeout: const Duration(seconds: 15),
             );
+            if (_isApiSuccess(wRes)) {
+              final verifyMap = await _softGetMap(endpoints['wifi_mac_filter']);
+              final vMode = _parseMacFilterMode(verifyMap[mKey]);
+              final vMacs = _extractMacsFromAny(verifyMap[lKey] ?? [verifyMap]);
+              if (vMode == mode &&
+                  (mode == MacFilterMode.disabled || _macListsMatch(vMacs, targetSet))) {
+                return (true, candidate.toString(), observedKeys);
+              }
+            }
           } catch (_) {}
         }
       }
@@ -2476,6 +3084,7 @@ class GreenpacketD2Driver implements RouterDriver {
     required List<String> macs,
     Map<String, String> macLabels = const {},
   }) async {
+    _lastMacWriteError = '';
     final cleanMacs = <String>[];
     final seen = <String>{};
     for (final raw in macs) {
@@ -2487,6 +3096,37 @@ class GreenpacketD2Driver implements RouterDriver {
 
     try {
       if (_protocol == _GpProtocol.webV1) {
+        // 1) Replay any auto-learned schema captured from the router's own WebView form FIRST!
+        if (_learnedMacSchemas.isNotEmpty && cleanMacs.isNotEmpty) {
+          final (learnedOk, learnedSrc) = await _tryLearnedMacSchemas(
+            mode,
+            cleanMacs,
+            macLabels,
+          );
+          if (learnedOk) {
+            _lastValidMacFilter = MacFilterState(
+              mode: mode,
+              macs: cleanMacs,
+              rawModeValue: mode.name,
+              source: learnedSrc,
+            );
+            final modeAr = switch (mode) {
+              MacFilterMode.disabled => 'تعطيل فلتر MAC',
+              MacFilterMode.blacklist => 'القائمة السوداء (${cleanMacs.length} جهاز — تم التحقق)',
+              MacFilterMode.whitelist => 'القائمة البيضاء (${cleanMacs.length} جهاز مسموح — تم التحقق)',
+            };
+            final modeEn = switch (mode) {
+              MacFilterMode.disabled => 'MAC Filter Disabled',
+              MacFilterMode.blacklist => 'Blacklist (${cleanMacs.length} device(s) — verified)',
+              MacFilterMode.whitelist => 'Whitelist (${cleanMacs.length} allowed — verified)',
+            };
+            return DriverActionResult.ok(
+              'تم تطبيق $modeAr بنجاح عبر ($learnedSrc)',
+              'Applied $modeEn successfully via ($learnedSrc)',
+            );
+          }
+        }
+
         await _discoverMacApiSchema();
 
         bool fwVerified = false;
@@ -2517,6 +3157,9 @@ class GreenpacketD2Driver implements RouterDriver {
           appliedRawMode = rawMode;
           if (!fwListOk && fwModeOk) {
             fwListOk = await _syncFirewallMacListVerified(cleanMacs, macLabels, rawMode);
+          }
+          if (fwModeOk && !fwListOk && cleanMacs.isNotEmpty) {
+            await _setFirewallMacMode(MacFilterMode.disabled);
           }
           fwVerified = fwModeOk && (fwListOk || cleanMacs.isEmpty);
 
@@ -2580,10 +3223,11 @@ class GreenpacketD2Driver implements RouterDriver {
           );
         }
 
+        final errPart = _lastMacWriteError.isNotEmpty ? ' • err=$_lastMacWriteError' : '';
         final hints = _discoveredMacHints.isNotEmpty ? ' • js=$_discoveredMacHints' : '';
         return DriverActionResult.fail(
-          'لم يحفظ الراوتر القائمة فعلياً (تم إلغاء وضع الحظر لتفادي قفل الشبكة). مفاتيح الراوتر: fw=$fwKeys wifi=$wifiKeys — جرّب فتح صفحة الراوتر لتأكيد الحظر أو نسخ التقرير من فاحص الـ API.',
-          'Router did not persist the MAC list (anti-lockout rollback applied). Keys: fw=$fwKeys wifi=$wifiKeys$hints',
+          'لم يحفظ الراوتر القائمة فعلياً (تم إلغاء وضع الحظر لتفادي قفل الشبكة). fw=$fwKeys wifi=$wifiKeys$errPart — افتح «صفحة الراوتر» واضغط Submit مرة واحدة ليتعلم التطبيق صيغة راوترك تلقائياً.',
+          'Router did not persist the MAC list (anti-lockout rollback applied). fw=$fwKeys wifi=$wifiKeys$errPart$hints',
         );
       }
 
@@ -2673,9 +3317,10 @@ class GreenpacketD2Driver implements RouterDriver {
         };
         final res = await _request(
           'POST',
-          endpoints['qos_limit'],
+          _activeQosEndpoint ?? endpoints['qos_limit'],
           data: _protocol == _GpProtocol.webV1 ? payload : FormData.fromMap(payload),
           contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
+          receiveTimeout: const Duration(seconds: 15),
         );
         if (_isApiSuccess(res)) {
           return DriverActionResult.ok(
@@ -3667,12 +4312,12 @@ class GreenpacketD2Driver implements RouterDriver {
       }
 
       final host = _extractCleanHost(_profile.host);
-      final candidatePorts = <int>[
+      final candidatePorts = <int>{
         _profile.telnetPort,
         23,
         2323,
         8023,
-      ].toSet().toList();
+      }.toList();
       int? openedPort;
       for (final p in candidatePorts) {
         final ok = await TelnetRouterHelper.isPortReachable(host, p);
@@ -3700,6 +4345,84 @@ class GreenpacketD2Driver implements RouterDriver {
       );
     } catch (e) {
       return DriverActionResult.fail('خطأ أثناء تعديل Telnet: $e', 'Error updating Telnet: $e');
+    }
+  }
+
+  @override
+  Future<bool?> fetchRouterSshEnabled() async {
+    final m = await _softGetMap(endpoints['device_mgmt']);
+    if (!m.containsKey('SSHServiceEnable')) return null;
+    return _boolVal(m, ['SSHServiceEnable']);
+  }
+
+  @override
+  Future<DriverActionResult> setRouterSshEnabled(bool enabled) async {
+    try {
+      final current = await _softGetMap(endpoints['device_mgmt']);
+      final payload = current.isEmpty
+          ? <String, dynamic>{
+              'SSHServiceEnable': enabled ? 'Enable' : 'Disable',
+              'SSHFromWANEnable': 'Disable',
+            }
+          : <String, dynamic>{
+              ...current,
+              // Strictly LAN-only: force SSHFromWANEnable disabled
+              'SSHServiceEnable': _encodeBoolLike(
+                current['SSHServiceEnable'] ?? 'Disable',
+                enabled,
+              ),
+              if (current.containsKey('SSHFromWANEnable'))
+                'SSHFromWANEnable': _encodeBoolLike(
+                  current['SSHFromWANEnable'],
+                  false,
+                ),
+            };
+      final res = await _request(
+        'POST',
+        endpoints['device_mgmt'],
+        data: payload,
+        contentType: 'application/json',
+        receiveTimeout: const Duration(seconds: 18),
+      );
+      if (!_isApiSuccess(res)) {
+        final err = _extractApiError(res);
+        return DriverActionResult.fail(
+          'رفض سوفتوير فودافون تعديل SSHServiceEnable ($err).',
+          'Vodafone firmware rejected modifying SSHServiceEnable ($err).',
+        );
+      }
+
+      if (!enabled) {
+        return DriverActionResult.ok(
+          'تم إيقاف خدمة SSH في الراوتر',
+          'Router SSH service disabled',
+        );
+      }
+
+      await Future<void>.delayed(const Duration(milliseconds: 1500));
+      final verify = await _softGetMap(endpoints['device_mgmt']);
+      if (verify.containsKey('SSHServiceEnable') &&
+          !_boolVal(verify, ['SSHServiceEnable'])) {
+        return DriverActionResult.fail(
+          'أعاد سوفتوير فودافون مصر قيمة SSHServiceEnable إلى Disable بعد الحفظ.',
+          'Vodafone Egypt firmware reverted SSHServiceEnable back to Disable after saving.',
+        );
+      }
+
+      final host = _extractCleanHost(_profile.host);
+      final open22 = await TelnetRouterHelper.isPortReachable(host, 22);
+      if (open22) {
+        return DriverActionResult.ok(
+          'تم تفعيل SSH محلياً فعلياً والمنفذ 22 مفتوح الآن على LAN!',
+          'LAN SSH persisted and port 22 is open on LAN!',
+        );
+      }
+      return DriverActionResult.fail(
+        'حفظ الراوتر SSHServiceEnable=Enable، لكن المنفذ 22 (SSH) ما زال مغلقاً على LAN. سوفتوير فودافون مصر غالباً لا يشغّل خدمة sshd/dropbear.',
+        'Router saved SSHServiceEnable=Enable, but LAN port 22 remains closed. Vodafone Egypt firmware likely disables sshd/dropbear.',
+      );
+    } catch (e) {
+      return DriverActionResult.fail('خطأ أثناء تعديل SSH: $e', 'Error updating SSH: $e');
     }
   }
 

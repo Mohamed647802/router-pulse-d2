@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../providers/app_controller.dart';
@@ -38,8 +39,15 @@ class CapturedApiCall {
 
 class RouterWebViewScreen extends StatefulWidget {
   final String initialUrl;
+  final List<String> helperMacs;
+  final String? helperTitle;
 
-  const RouterWebViewScreen({super.key, required this.initialUrl});
+  const RouterWebViewScreen({
+    super.key,
+    required this.initialUrl,
+    this.helperMacs = const [],
+    this.helperTitle,
+  });
 
   @override
   State<RouterWebViewScreen> createState() => _RouterWebViewScreenState();
@@ -58,6 +66,9 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
   String? _capturedCookie;
   bool _sessionDetected = false;
   bool _adoptingSession = false;
+  bool _organizedMobileMode = true;
+  bool _hideSessionBanner = false;
+  bool _learnedSchemaThisSession = false;
 
   static bool _isTrustedLocalHost(String host) {
     final h = host.toLowerCase().trim();
@@ -253,12 +264,43 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
     return redact(text);
   }
 
+  function tryEmitLearnedMacSchema(method, url, rawBody, status, resText) {
+    try {
+      var m = String(method || '').toUpperCase();
+      if (m !== 'POST' && m !== 'PUT' && m !== 'DELETE') return;
+      if (status < 200 || status >= 300) return;
+      var u = String(url || '');
+      if (!/macfilter|macblackwhile|accesslist|maclist/i.test(u)) return;
+      if (!rawBody) return;
+      if (resText) {
+        try {
+          var parsedRes = JSON.parse(resText);
+          if (parsedRes && typeof parsedRes === 'object' && parsedRes.code !== undefined && parsedRes.code !== null) {
+            var codeVal = String(parsedRes.code).toLowerCase();
+            if (codeVal !== '0' && codeVal !== '200' && codeVal !== 'ok') return;
+          }
+        } catch (e) {}
+      }
+      emit({
+        type: 'learned_mac_schema',
+        method: m,
+        url: u,
+        requestRaw: String(rawBody).slice(0, 2000),
+        responsePreview: summarizeResponse(resText)
+      });
+    } catch (e) {}
+  }
+
   var origFetch = window.fetch;
   if (origFetch) {
     window.fetch = function(input, init) {
       var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
       var method = (init && init.method) ? init.method : ((input && input.method) ? input.method : 'GET');
-      var reqBody = (init && init.body) ? redact(init.body) : '';
+      var rawBodyStr = '';
+      try {
+        if (init && init.body) rawBodyStr = typeof init.body === 'string' ? init.body : JSON.stringify(init.body);
+      } catch (e) {}
+      var reqBody = rawBodyStr ? redact(rawBodyStr) : '';
       var authVal = readAuthHeader(init && init.headers) || readAuthHeader(input && input.headers);
       if (authVal) emitAuth(authVal);
       return origFetch.apply(this, arguments).then(function(res) {
@@ -270,6 +312,7 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
           clone.text().then(function(txt) {
             if (res.status >= 200 && res.status < 300) {
               tryEmitLoginResponseToken(url, txt);
+              tryEmitLearnedMacSchema(method, url, rawBodyStr, res.status, txt);
             }
             emit({
               method: String(method).toUpperCase(),
@@ -305,12 +348,17 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
   };
   XMLHttpRequest.prototype.send = function(body) {
     var xhr = this;
-    var reqBody = body ? redact(body) : '';
+    var rawBodyStr = '';
+    try {
+      if (body) rawBodyStr = typeof body === 'string' ? body : String(body);
+    } catch (e) {}
+    var reqBody = rawBodyStr ? redact(rawBodyStr) : '';
     xhr.addEventListener('loadend', function() {
       try {
         var rtxt = xhr.responseText || '';
         if (xhr.status >= 200 && xhr.status < 300) {
           tryEmitLoginResponseToken(xhr.__rpUrl || '', rtxt);
+          tryEmitLearnedMacSchema(xhr.__rpMethod || 'GET', xhr.__rpUrl || '', rawBodyStr, xhr.status, rtxt);
           if (String(xhr.__rpUrl || '').indexOf('/web/v1/') !== -1 && String(xhr.__rpUrl || '').indexOf('/user/login') === -1) {
             emitAuth(xhr.__rpAuth || findStoredToken());
           }
@@ -330,6 +378,155 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
   window.__rpEmitStoredAuth();
 })();
 ''';
+
+  static String _layoutAdapterScript(bool mobileMode) {
+    if (!mobileMode) {
+      return r'''
+(function() {
+  var st = document.getElementById('rp-mobile-layout');
+  if (st) st.remove();
+  var btn = document.getElementById('rp-menu-toggle-btn');
+  if (btn) btn.remove();
+  var hidden = document.querySelectorAll('[data-rp-hidden="1"]');
+  for (var i = 0; i < hidden.length; i++) {
+    hidden[i].style.display = hidden[i].getAttribute('data-rp-prev-display') || '';
+    hidden[i].removeAttribute('data-rp-hidden');
+    hidden[i].removeAttribute('data-rp-prev-display');
+  }
+  var vp = document.querySelector('meta[name="viewport"]');
+  if (!vp) {
+    vp = document.createElement('meta');
+    vp.name = 'viewport';
+    document.head.appendChild(vp);
+  }
+  vp.content = 'width=1180, initial-scale=0.33, minimum-scale=0.25, maximum-scale=3.0, user-scalable=yes';
+})();
+''';
+    }
+    return r'''
+(function() {
+  var vp = document.querySelector('meta[name="viewport"]');
+  if (!vp) {
+    vp = document.createElement('meta');
+    vp.name = 'viewport';
+    document.head.appendChild(vp);
+  }
+  vp.content = 'width=device-width, initial-scale=1.0, maximum-scale=3.0, user-scalable=yes';
+
+  var style = document.getElementById('rp-mobile-layout');
+  if (!style) {
+    style = document.createElement('style');
+    style.id = 'rp-mobile-layout';
+    document.head.appendChild(style);
+  }
+  style.textContent = [
+    'html, body { max-width: 100vw !important; overflow-x: hidden !important; box-sizing: border-box !important; }',
+    '*, *::before, *::after { box-sizing: border-box !important; }',
+    '#app, .el-container, .main-wrapper, .content-wrapper, .layout-container { width: 100% !important; max-width: 100vw !important; min-width: 0 !important; flex-direction: column !important; display: block !important; overflow-x: hidden !important; }',
+    'aside, .el-aside, [class*="sidebar"], [class*="left-menu"], [class*="leftMenu"], .menu-wrapper, .nav-left, .left-nav { width: 100% !important; max-width: 100% !important; min-width: 0 !important; height: auto !important; float: none !important; position: static !important; }',
+    'main, .el-main, [class*="right-content"], [class*="content-right"], [class*="main-content"], .right-panel { width: 100% !important; max-width: 100% !important; min-width: 0 !important; margin-left: 0 !important; margin-right: 0 !important; padding: 10px !important; float: none !important; position: static !important; }',
+    'header, .el-header, .top-nav, .nav-bar, .navbar, .header-nav { width: 100% !important; max-width: 100vw !important; overflow-x: auto !important; white-space: nowrap !important; height: auto !important; min-height: 44px !important; }',
+    '.el-menu--horizontal, .nav-tabs, [class*="top-menu"], [class*="navMenu"] { display: flex !important; flex-wrap: nowrap !important; overflow-x: auto !important; width: 100% !important; }',
+    '.el-menu--horizontal > *, .nav-tabs > * { flex: 0 0 auto !important; }',
+    'table, .el-table, .el-table__body-wrapper { display: block !important; width: 100% !important; max-width: 100vw !important; overflow-x: auto !important; }',
+    '.el-form-item { display: block !important; width: 100% !important; margin-bottom: 10px !important; }',
+    '.el-form-item__label { float: none !important; width: auto !important; text-align: start !important; display: block !important; line-height: 1.5 !important; }',
+    '.el-form-item__content { margin-left: 0 !important; margin-right: 0 !important; width: 100% !important; }',
+    '.el-input, .el-select, input[type="text"], input[type="password"], select, textarea { max-width: 100% !important; width: 100% !important; }',
+    'button, .el-button { position: static !important; margin: 4px 2px !important; max-width: 100% !important; white-space: normal !important; }',
+    '.el-dialog, .el-message-box { width: 94vw !important; max-width: 94vw !important; }',
+    '#rp-menu-toggle-btn { display: block; width: 100%; padding: 10px 14px; background: #1e2430; color: #fff; border: none; border-bottom: 2px solid #e60000; font-size: 14px; font-weight: 700; text-align: center; cursor: pointer; }'
+  ].join('\n');
+
+  function findSidebars() {
+    var list = document.querySelectorAll('aside, .el-aside, [class*="sidebar"], [class*="left-menu"], [class*="leftMenu"], .menu-wrapper, .nav-left, .left-nav');
+    var result = [];
+    for (var i = 0; i < list.length; i++) {
+      var el = list[i];
+      if (el.offsetHeight > 40 || el.querySelectorAll('li, a').length >= 3) {
+        result.push(el);
+      }
+    }
+    return result;
+  }
+
+  function setSidebarsCollapsed(collapsed) {
+    var bars = findSidebars();
+    for (var i = 0; i < bars.length; i++) {
+      var el = bars[i];
+      if (collapsed) {
+        if (!el.hasAttribute('data-rp-prev-display')) {
+          el.setAttribute('data-rp-prev-display', el.style.display || '');
+        }
+        el.setAttribute('data-rp-hidden', '1');
+        el.style.display = 'none';
+      } else {
+        el.style.display = el.getAttribute('data-rp-prev-display') || '';
+        el.removeAttribute('data-rp-hidden');
+      }
+    }
+    var btn = document.getElementById('rp-menu-toggle-btn');
+    if (btn) {
+      btn.textContent = collapsed ? '☰ القائمة / Router Menu' : '✕ إخفاء القائمة / Hide Menu';
+    }
+  }
+
+  function ensureToggle() {
+    var bars = findSidebars();
+    if (!bars.length) return;
+    var first = bars[0];
+    var btn = document.getElementById('rp-menu-toggle-btn');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.id = 'rp-menu-toggle-btn';
+      btn.type = 'button';
+      btn.setAttribute('data-collapsed', '0');
+      btn.textContent = '✕ إخفاء القائمة / Hide Menu';
+      btn.addEventListener('click', function() {
+        var nowCollapsed = btn.getAttribute('data-collapsed') === '1';
+        btn.setAttribute('data-collapsed', nowCollapsed ? '0' : '1');
+        setSidebarsCollapsed(!nowCollapsed);
+      });
+      if (first.parentNode) {
+        first.parentNode.insertBefore(btn, first);
+      }
+    }
+    // Auto-collapse sidebar when user taps a leaf navigation item
+    for (var i = 0; i < bars.length; i++) {
+      var items = bars[i].querySelectorAll('li.el-menu-item, a, [role="menuitem"]');
+      for (var j = 0; j < items.length; j++) {
+        if (items[j].getAttribute('data-rp-bound') === '1') continue;
+        items[j].setAttribute('data-rp-bound', '1');
+        items[j].addEventListener('click', function() {
+          if (this.classList && this.classList.contains('el-submenu__title')) return;
+          setTimeout(function() {
+            var b = document.getElementById('rp-menu-toggle-btn');
+            if (b) {
+              b.setAttribute('data-collapsed', '1');
+              setSidebarsCollapsed(true);
+            }
+          }, 150);
+        });
+      }
+    }
+  }
+
+  ensureToggle();
+  if (!window.__rpLayoutObserverInstalled) {
+    window.__rpLayoutObserverInstalled = true;
+    window.addEventListener('hashchange', function() {
+      setTimeout(ensureToggle, 250);
+    });
+    try {
+      var obs = new MutationObserver(function() {
+        if (document.getElementById('rp-mobile-layout')) ensureToggle();
+      });
+      obs.observe(document.body, { childList: true, subtree: true });
+    } catch (e) {}
+  }
+})();
+''';
+  }
 
   void _syncSchemeFromUrl(String url) {
     final uri = Uri.tryParse(url);
@@ -354,63 +551,74 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
     _currentUrl = 'https://$_host';
 
     if (!kIsWeb) {
-      final c = WebViewController()
-        ..setJavaScriptMode(JavaScriptMode.unrestricted)
-        ..addJavaScriptChannel(
-          'RouterApiSniffer',
-          onMessageReceived: _handleSnifferMessage,
-        )
-        ..setNavigationDelegate(
-          NavigationDelegate(
-            onProgress: (p) {
-              if (mounted) setState(() => _progress = p);
-            },
-            onPageStarted: (url) {
-              if (mounted) {
-                setState(() {
-                  _currentUrl = url;
-                  _syncSchemeFromUrl(url);
-                  _loadError = null;
-                });
-              }
-            },
-            onPageFinished: (url) {
-              if (mounted) {
-                setState(() {
-                  _currentUrl = url;
-                  _syncSchemeFromUrl(url);
-                });
-              }
-              _controller?.runJavaScript(_snifferScript());
-            },
-            onSslAuthError: (SslAuthError error) {
-              final uri = Uri.tryParse(_currentUrl);
-              final checkHost = (uri != null && uri.host.isNotEmpty) ? uri.host : _host;
-              if (_isTrustedLocalHost(checkHost)) {
-                error.proceed();
-              } else {
-                error.cancel();
-              }
-            },
-            onWebResourceError: (WebResourceError error) {
-              if (error.isForMainFrame != true) return;
-              // If HTTPS failed at TCP/connection level (e.g. port 443 closed), try HTTP once
-              final isSslErr = error.errorType == WebResourceErrorType.failedSslHandshake;
-              if (_useHttps && !_triedHttpFallback && !isSslErr) {
-                _triedHttpFallback = true;
-                _switchScheme(false);
-                return;
-              }
-              if (mounted) {
-                setState(() {
-                  _loadError = error.description;
-                });
-              }
-            },
-          ),
-        )
-        ..loadRequest(Uri.parse(_currentUrl));
-      _controller = c;
+      try {
+        final c = WebViewController()
+          ..setJavaScriptMode(JavaScriptMode.unrestricted)
+          ..enableZoom(true)
+          ..addJavaScriptChannel(
+            'RouterApiSniffer',
+            onMessageReceived: _handleSnifferMessage,
+          )
+          ..setNavigationDelegate(
+            NavigationDelegate(
+              onProgress: (p) {
+                if (mounted) setState(() => _progress = p);
+              },
+              onPageStarted: (url) {
+                if (mounted) {
+                  setState(() {
+                    _currentUrl = url;
+                    _syncSchemeFromUrl(url);
+                    _loadError = null;
+                  });
+                }
+              },
+              onPageFinished: (url) {
+                if (mounted) {
+                  setState(() {
+                    _currentUrl = url;
+                    _syncSchemeFromUrl(url);
+                  });
+                }
+                _controller?.runJavaScript(_snifferScript());
+                _controller?.runJavaScript(_layoutAdapterScript(_organizedMobileMode));
+              },
+              onSslAuthError: (SslAuthError error) {
+                final uri = Uri.tryParse(_currentUrl);
+                final checkHost = (uri != null && uri.host.isNotEmpty) ? uri.host : _host;
+                if (_isTrustedLocalHost(checkHost)) {
+                  error.proceed();
+                } else {
+                  error.cancel();
+                }
+              },
+              onWebResourceError: (WebResourceError error) {
+                if (error.isForMainFrame != true) return;
+                // If HTTPS failed at TCP/connection level (e.g. port 443 closed), try HTTP once
+                final isSslErr = error.errorType == WebResourceErrorType.failedSslHandshake;
+                if (_useHttps && !_triedHttpFallback && !isSslErr) {
+                  _triedHttpFallback = true;
+                  _switchScheme(false);
+                  return;
+                }
+                if (mounted) {
+                  setState(() {
+                    _loadError = error.description;
+                  });
+                }
+              },
+            ),
+          )
+          ..loadRequest(Uri.parse(_currentUrl));
+        if (c.platform is AndroidWebViewController) {
+          final android = c.platform as AndroidWebViewController;
+          android.setUseWideViewPort(true);
+          android.setTextZoom(100);
+        }
+        _controller = c;
+      } catch (_) {
+        _controller = null;
+      }
     }
   }
 
@@ -434,6 +642,66 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
         }
         if (changed && mounted) {
           setState(() {});
+        }
+        return;
+      }
+
+      if (decoded['type'] == 'learned_mac_schema') {
+        final rawUrl = decoded['url']?.toString().trim() ?? '';
+        final method = decoded['method']?.toString().trim().toUpperCase() ?? 'POST';
+        final rawReq = decoded['requestRaw']?.toString().trim() ?? '';
+        if (rawUrl.isNotEmpty && rawReq.isNotEmpty) {
+          final uri = Uri.tryParse(rawUrl);
+          final relPath = uri != null && uri.path.isNotEmpty
+              ? (uri.hasQuery ? '${uri.path}?${uri.query}' : uri.path)
+              : rawUrl;
+          final macRe = RegExp(
+            r'\b([0-9A-Fa-f]{2}(?:[:\-][0-9A-Fa-f]{2}){5})\b',
+          );
+          final mMatch = macRe.firstMatch(rawReq);
+          if (mMatch == null) return;
+          final sample = mMatch.group(1)!;
+          final isHyphen = sample.contains('-');
+          final isUpper = sample == sample.toUpperCase();
+          final String macCase = isHyphen
+              ? (isUpper ? 'hyphen_upper' : 'hyphen')
+              : (isUpper ? 'upper' : 'lower');
+          try {
+            final decodedBody = jsonDecode(rawReq);
+            dynamic templatize(dynamic node) {
+              if (node is String) {
+                return node.replaceAll(macRe, '{{MAC}}');
+              }
+              if (node is List) return node.map(templatize).toList();
+              if (node is Map) {
+                return node.map((k, v) => MapEntry(k.toString(), templatize(v)));
+              }
+              return node;
+            }
+
+            final schema = <String, dynamic>{
+              'url': relPath,
+              'method': method,
+              'macCase': macCase,
+              'bodyTemplate': templatize(decodedBody),
+              'learnedAt': DateTime.now().toIso8601String(),
+            };
+            if (mounted) {
+              final ctrl = context.read<AppController>();
+              ctrl.saveLearnedMacSchema(schema);
+              setState(() => _learnedSchemaThisSession = true);
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  backgroundColor: AppTheme.successGreen,
+                  content: Text(
+                    ctrl.isArabic
+                        ? 'تم تعلّم صيغة القائمة البيضاء/السوداء لراوترك تلقائياً ($method $relPath)!'
+                        : 'Learned router MAC filter schema ($method $relPath)!',
+                  ),
+                ),
+              );
+            }
+          } catch (_) {}
         }
         return;
       }
@@ -701,30 +969,47 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
 
     return Scaffold(
       appBar: AppBar(
+        titleSpacing: 8,
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              ar ? 'صفحة الراوتر الأصلية' : 'Native Router Admin',
+              ar ? 'صفحة الراوتر' : 'Router Page',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800),
             ),
             Text(
               _currentUrl,
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 11, color: Colors.grey),
+              style: const TextStyle(fontSize: 10.5, color: Colors.grey),
             ),
           ],
         ),
         actions: [
           if (_controller != null) ...[
-            TextButton(
-              onPressed: () {
-                _triedHttpFallback = true;
-                _switchScheme(!_useHttps);
-              },
-              child: Text(
-                _useHttps ? 'HTTPS' : 'HTTP',
-                style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: ActionChip(
+                visualDensity: VisualDensity.compact,
+                avatar: Icon(
+                  _organizedMobileMode
+                      ? Icons.phone_android_rounded
+                      : Icons.desktop_windows_rounded,
+                  size: 15,
+                  color: AppTheme.vodafoneCrimson,
+                ),
+                label: Text(
+                  _organizedMobileMode
+                      ? (ar ? 'منظّم' : 'Mobile')
+                      : (ar ? 'مكتب' : 'Desktop'),
+                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800),
+                ),
+                onPressed: () {
+                  setState(() => _organizedMobileMode = !_organizedMobileMode);
+                  _controller?.runJavaScript(_layoutAdapterScript(_organizedMobileMode));
+                },
               ),
             ),
             IconButton(
@@ -736,111 +1021,252 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
                 child: const Icon(Icons.radar_rounded),
               ),
             ),
-            IconButton(
-              icon: const Icon(Icons.refresh_rounded),
-              onPressed: () {
-                setState(() => _loadError = null);
-                _controller?.reload();
+            PopupMenuButton<String>(
+              onSelected: (val) {
+                if (val == 'refresh') {
+                  setState(() => _loadError = null);
+                  _controller?.reload();
+                } else if (val == 'scheme') {
+                  _triedHttpFallback = true;
+                  _switchScheme(!_useHttps);
+                } else if (val == 'banner') {
+                  setState(() => _hideSessionBanner = false);
+                }
               },
-            ),
-          ],
-        ],
-      ),
-      body: kIsWeb || _controller == null
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.open_in_browser_rounded, size: 54, color: Colors.grey),
-                    const SizedBox(height: 12),
-                    Text(
-                      ar
-                          ? 'المتصفح المدمج WebView يعمل مباشرة على أندرويد و iOS.\nعلى المتصفح يمكنك فتح $_currentUrl في تبويب جديد.'
-                          : 'Embedded WebView runs natively on Android & iOS.\nOn Web, open $_currentUrl in a new browser tab.',
-                      textAlign: TextAlign.center,
-                    ),
-                  ],
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  value: 'refresh',
+                  child: Row(
+                    children: [
+                      const Icon(Icons.refresh_rounded, size: 18),
+                      const SizedBox(width: 8),
+                      Text(ar ? 'تحديث الصفحة' : 'Reload Page'),
+                    ],
+                  ),
                 ),
-              ),
-            )
-          : Column(
-              children: [
-                if (_progress < 100 && _loadError == null)
-                  LinearProgressIndicator(value: _progress / 100),
-                if (_loadError != null)
-                  Container(
-                    width: double.infinity,
-                    color: AppTheme.dangerRed.withValues(alpha: 0.14),
-                    padding: const EdgeInsets.all(12),
+                PopupMenuItem(
+                  value: 'scheme',
+                  child: Row(
+                    children: [
+                      const Icon(Icons.lock_outline_rounded, size: 18),
+                      const SizedBox(width: 8),
+                      Text(
+                        _useHttps
+                            ? (ar ? 'التبديل إلى HTTP' : 'Switch to HTTP')
+                            : (ar ? 'التبديل إلى HTTPS' : 'Switch to HTTPS'),
+                      ),
+                    ],
+                  ),
+                ),
+                if (_hideSessionBanner && (_capturedAuthToken != null || _sessionDetected))
+                  PopupMenuItem(
+                    value: 'banner',
                     child: Row(
                       children: [
-                        const Icon(Icons.wifi_off_rounded, color: AppTheme.dangerRed),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            ar
-                                ? 'تعذر تحميل الصفحة ($_loadError). تأكد من إيقاف بيانات الموبايل والاتصال بواي فاي الراوتر أو بدّل HTTPS/HTTP.'
-                                : 'Failed to load page ($_loadError). Turn off mobile data or toggle HTTPS/HTTP.',
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                        ),
-                        TextButton(
-                          onPressed: () {
-                            setState(() => _loadError = null);
-                            _controller?.loadRequest(Uri.parse(_currentUrl));
-                          },
-                          child: Text(ar ? 'إعادة' : 'Retry'),
-                        ),
+                        const Icon(Icons.login_rounded, size: 18, color: AppTheme.successGreen),
+                        const SizedBox(width: 8),
+                        Text(ar ? 'إظهار شريط الدخول للتطبيق' : 'Show Session Banner'),
                       ],
-                    ),
-                  ),
-                Expanded(child: WebViewWidget(controller: _controller!)),
-                if (_capturedAuthToken != null || _sessionDetected)
-                  SafeArea(
-                    top: false,
-                    child: Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-                      decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.surface,
-                        border: Border(
-                          top: BorderSide(
-                            color: AppTheme.successGreen.withValues(alpha: 0.45),
-                          ),
-                        ),
-                      ),
-                      child: FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: AppTheme.successGreen,
-                          foregroundColor: Colors.white,
-                          minimumSize: const Size.fromHeight(46),
-                        ),
-                        onPressed: _adoptingSession
-                            ? null
-                            : () => _adoptSession(context),
-                        icon: _adoptingSession
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : const Icon(Icons.login_rounded),
-                        label: Text(
-                          ar
-                              ? 'تم اكتشاف جلسة الراوتر — اضغط للدخول المباشر للتطبيق'
-                              : 'Router session detected — Tap to open native app',
-                          textAlign: TextAlign.center,
-                        ),
-                      ),
                     ),
                   ),
               ],
             ),
+          ],
+        ],
+      ),
+      body: Column(
+        children: [
+          if (widget.helperMacs.isNotEmpty)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+              decoration: BoxDecoration(
+                color: (_learnedSchemaThisSession ? AppTheme.successGreen : AppTheme.infoBlue)
+                    .withValues(alpha: 0.14),
+                border: Border(
+                  bottom: BorderSide(
+                    color: (_learnedSchemaThisSession ? AppTheme.successGreen : AppTheme.infoBlue)
+                        .withValues(alpha: 0.35),
+                  ),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        _learnedSchemaThisSession
+                            ? Icons.check_circle_rounded
+                            : Icons.auto_fix_high_rounded,
+                        size: 16,
+                        color: _learnedSchemaThisSession
+                            ? AppTheme.successGreen
+                            : AppTheme.infoBlue,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          _learnedSchemaThisSession
+                              ? (ar
+                                  ? 'تم تعلّم صيغة راوترك بنجاح! يمكنك الآن استخدام التطبيق مباشرة.'
+                                  : 'Learned your router format! You can now use the native app.')
+                              : (widget.helperTitle ??
+                                  (ar
+                                      ? 'اضغط على أي MAC لنسخه ثم احفظ من صفحة الراوتر'
+                                      : 'Tap a MAC to copy, then submit inside the router form')),
+                          style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final mac in widget.helperMacs)
+                          Padding(
+                            padding: const EdgeInsetsDirectional.only(end: 6),
+                            child: ActionChip(
+                              visualDensity: VisualDensity.compact,
+                              avatar: const Icon(Icons.copy_rounded, size: 13),
+                              label: Text(
+                                mac,
+                                style: const TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              onPressed: () {
+                                Clipboard.setData(ClipboardData(text: mac));
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    duration: const Duration(seconds: 2),
+                                    content: Text(ar ? 'تم نسخ $mac' : 'Copied $mac'),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: kIsWeb || _controller == null
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.open_in_browser_rounded, size: 54, color: Colors.grey),
+                          const SizedBox(height: 12),
+                          Text(
+                            ar
+                                ? 'المتصفح المدمج WebView يعمل مباشرة على أندرويد و iOS.\nعلى المتصفح يمكنك فتح $_currentUrl في تبويب جديد.'
+                                : 'Embedded WebView runs natively on Android & iOS.\nOn Web, open $_currentUrl in a new browser tab.',
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : Column(
+                    children: [
+                      if (_progress < 100 && _loadError == null)
+                        LinearProgressIndicator(value: _progress / 100),
+                      if (_loadError != null)
+                        Container(
+                          width: double.infinity,
+                          color: AppTheme.dangerRed.withValues(alpha: 0.14),
+                          padding: const EdgeInsets.all(12),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.wifi_off_rounded, color: AppTheme.dangerRed),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  ar
+                                      ? 'تعذر تحميل الصفحة ($_loadError). تأكد من إيقاف بيانات الموبايل والاتصال بواي فاي الراوتر أو بدّل HTTPS/HTTP.'
+                                      : 'Failed to load page ($_loadError). Turn off mobile data or toggle HTTPS/HTTP.',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: () {
+                                  setState(() => _loadError = null);
+                                  _controller?.loadRequest(Uri.parse(_currentUrl));
+                                },
+                                child: Text(ar ? 'إعادة' : 'Retry'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      Expanded(child: WebViewWidget(controller: _controller!)),
+                      if ((_capturedAuthToken != null || _sessionDetected) && !_hideSessionBanner)
+                        SafeArea(
+                          top: false,
+                          child: Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.fromLTRB(10, 8, 6, 10),
+                            decoration: BoxDecoration(
+                              color: Theme.of(context).colorScheme.surface,
+                              border: Border(
+                                top: BorderSide(
+                                  color: AppTheme.successGreen.withValues(alpha: 0.45),
+                                ),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: FilledButton.icon(
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor: AppTheme.successGreen,
+                                      foregroundColor: Colors.white,
+                                      minimumSize: const Size.fromHeight(44),
+                                    ),
+                                    onPressed: _adoptingSession
+                                        ? null
+                                        : () => _adoptSession(context),
+                                    icon: _adoptingSession
+                                        ? const SizedBox(
+                                            width: 18,
+                                            height: 18,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: Colors.white,
+                                            ),
+                                          )
+                                        : const Icon(Icons.login_rounded, size: 18),
+                                    label: Text(
+                                      ar
+                                          ? 'دخول مباشر للتطبيق بالجلسة المكتشفة'
+                                          : 'Open Native App with Active Session',
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: ar ? 'إخفاء الشريط' : 'Hide banner',
+                                  onPressed: () => setState(() => _hideSessionBanner = true),
+                                  icon: const Icon(Icons.close_rounded, size: 20),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+          ),
+        ],
+      ),
     );
   }
 }

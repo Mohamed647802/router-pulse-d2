@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:router_pulse/app.dart';
 import 'package:router_pulse/core/storage/local_storage_service.dart';
+import 'package:router_pulse/core/utils/formatters.dart';
 import 'package:router_pulse/core/utils/oui_vendor_lookup.dart';
 import 'package:router_pulse/drivers/demo_router_driver.dart';
 import 'package:router_pulse/drivers/greenpacket_d2_driver.dart';
@@ -22,7 +23,9 @@ import 'package:router_pulse/models/wifi_config.dart';
 import 'package:router_pulse/providers/app_controller.dart';
 import 'package:router_pulse/services/network_discovery_service.dart';
 import 'package:router_pulse/services/security_audit_service.dart';
+import 'package:router_pulse/ui/screens/devices_screen.dart';
 import 'package:router_pulse/ui/screens/quota_manager_screen.dart';
+import 'package:router_pulse/ui/screens/router_webview_screen.dart';
 import 'package:router_pulse/ui/screens/wifi_screen.dart';
 import 'package:router_pulse/ui/widgets/wifi_qr_dialog.dart';
 
@@ -1557,6 +1560,499 @@ Chain RP_ACCT (1 references)
       final clsRes = await drvClosed.setRouterTelnetEnabled(true);
       expect(clsRes.success, isFalse);
       expect(persisted, 'Enable');
+    });
+  });
+
+  group('v2.2.0 online MAC UI, auto-learning, 4-shape Wi-Fi MAC, strict FW, and high-res daily usage', () {
+    test('high-res sessionBytes daily tracking, zero double-counting, seedTodayFromSessionBytes, and formatGb', () async {
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevOverrides);
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+
+      String mockMonthly = '100GB';
+      String mockSession = '10MB';
+      server.listen((req) async {
+        req.response.headers.contentType = ContentType.json;
+        if (req.uri.path == '/web/v1/setting/network/wan/gettraffic') {
+          req.response.write(jsonEncode({
+            'code': 200,
+            'msg': 'ok',
+            'data': {
+              'MonthlyRecvDataUsage': mockMonthly,
+              'CurrentRecvVolume': mockSession,
+            },
+          }));
+        } else {
+          req.response.write(jsonEncode({'code': 200, 'msg': 'ok', 'data': {}}));
+        }
+        await req.response.close();
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      final storage = _TestStorage();
+      final controller = AppController(
+        storage: storage,
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+
+      final now = DateTime.now();
+      final gbBytes = 1024 * 1024 * 1024;
+      final expected10Mb = GreenpacketD2Driver.parseTrafficBytes('10MB');
+      final expected103Mb = GreenpacketD2Driver.parseTrafficBytes('10.3MB');
+      final expected11Mb = GreenpacketD2Driver.parseTrafficBytes('11MB');
+
+      await controller.updateQuotaConfig(
+        QuotaConfig(
+          totalPackageGb: 300,
+          cycleStartDate: now,
+          dailyUsageGb: const {},
+          lastTrackedWanBytes: 0,
+          lastTrackedDate: '',
+        ),
+      );
+      await controller.adoptWebViewSession(
+        host: '127.0.0.1:${server.port}',
+        useHttps: false,
+        authToken: 'tok-v22',
+      );
+
+      for (var i = 0; i < 60; i++) {
+        if (controller.quotaConfig.lastTrackedWanBytes == 100 * gbBytes &&
+            controller.status?.sessionBytes == expected10Mb) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(controller.quotaConfig.todayUsageGb(now), 0.0);
+      expect(controller.quotaConfig.lastTrackedWanBytes, 100 * gbBytes);
+
+      // +300 KB session delta while monthly stays flat at 100GB
+      mockSession = '10.3MB';
+      for (var i = 0; i < 40; i++) {
+        await controller.refreshLiveMetrics(force: true);
+        if (controller.status?.sessionBytes == expected103Mb) break;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      final afterSession = controller.quotaConfig.todayUsageGb(now);
+      expect(afterSession, closeTo(0.000293, 0.00002));
+      expect(Formatters.formatGb(afterSession), '0.3 MB');
+
+      // Monthly steps up by +0.001 GB (~1048 KB): reconcile pending ~300 KB with zero double-counting
+      mockMonthly = '100.001GB';
+      mockSession = '11MB';
+      final expectedMonthly = GreenpacketD2Driver.parseTrafficBytes('100.001GB');
+      for (var i = 0; i < 40; i++) {
+        await controller.refreshLiveMetrics(force: true);
+        if (controller.quotaConfig.lastTrackedWanBytes == expectedMonthly) break;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(controller.quotaConfig.todayUsageGb(now), closeTo(0.001, 0.00005));
+
+      // Seed today from sessionBytes (11 MB)
+      expect(controller.status?.sessionBytes, expected11Mb);
+      await controller.seedTodayFromSessionBytes();
+      expect(controller.quotaConfig.todayUsageGb(now), closeTo(expected11Mb / gbBytes, 0.00005));
+
+      await controller.disconnect();
+    });
+
+    test('Wi-Fi MAC filter supports Map, empty List, and non-empty List shapes with rich failure diagnostics', () async {
+      const targetMac = '26:73:83:8C:4C:F7';
+
+      GreenpacketD2Driver makeDriver(
+        Future<ResponseBody> Function(RequestOptions options) handler,
+        String id,
+      ) {
+        final dio = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+          ..httpClientAdapter = _MockAdapter(handler);
+        return GreenpacketD2Driver(
+          profile: RouterProfile(
+            id: id,
+            name: 'D2',
+            host: '192.168.0.1',
+            useHttps: true,
+            username: 'Vodafone',
+          ),
+          dio: dio,
+        )..adoptAuthenticatedSession(baseUrl: 'https://192.168.0.1', authToken: 'tok');
+      }
+
+      // Shape B: Settings is a Map
+      Map<String, dynamic> mapSettings = {'FilterMode': 'Disable', 'MacList': <String>[]};
+      final drvMap = makeDriver((opts) async {
+        if (opts.uri.path == '/web/v1/setting/wifi/macfilterconfig') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Settings': mapSettings}});
+          }
+          final body = opts.data as Map;
+          if (body['Settings'] is Map) {
+            mapSettings = Map<String, dynamic>.from(body['Settings'] as Map);
+          }
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+      }, 'wifi_map');
+      final resMap = await drvMap.applyMacFilter(mode: MacFilterMode.blacklist, macs: [targetMac]);
+      expect(resMap.success, isTrue);
+      final stMap = await drvMap.fetchMacFilterState();
+      expect(stMap.macs, contains(targetMac));
+
+      // Shape C: Settings is empty List []
+      List<dynamic> emptySettings = [];
+      final drvEmpty = makeDriver((opts) async {
+        if (opts.uri.path == '/web/v1/setting/wifi/macfilterconfig') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Settings': emptySettings}});
+          }
+          final body = opts.data as Map;
+          if (body['Settings'] is List) {
+            emptySettings = List<dynamic>.from(body['Settings'] as List);
+          }
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+      }, 'wifi_empty');
+      final resEmpty = await drvEmpty.applyMacFilter(mode: MacFilterMode.blacklist, macs: [targetMac]);
+      expect(resEmpty.success, isTrue);
+      final stEmpty = await drvEmpty.fetchMacFilterState();
+      expect(stEmpty.macs, contains(targetMac));
+
+      // Shape A: Settings is non-empty List
+      List<dynamic> listSettings = [
+        {'Band': '2.4G', 'FilterMode': 'Disable', 'MacList': <String>[]},
+      ];
+      final drvList = makeDriver((opts) async {
+        if (opts.uri.path == '/web/v1/setting/wifi/macfilterconfig') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Settings': listSettings}});
+          }
+          final body = opts.data as Map;
+          if (body['Settings'] is List) {
+            listSettings = List<dynamic>.from(body['Settings'] as List);
+          }
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+      }, 'wifi_list');
+      final resList = await drvList.applyMacFilter(mode: MacFilterMode.whitelist, macs: [targetMac]);
+      expect(resList.success, isTrue);
+      final stList = await drvList.fetchMacFilterState();
+      expect(stList.macs, contains(targetMac));
+
+      // Failing mock must emit rich diagnostics (never bare wifi=[])
+      final drvFail = makeDriver((opts) async {
+        if (opts.uri.path == '/web/v1/setting/wifi/macfilterconfig') {
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Settings': []}});
+        }
+        if (opts.uri.path == '/web/v1/setting/firewall/macblackwhileconfig') {
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'FwMacFilterMode': 'Disable'}});
+        }
+        return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Items': []}});
+      }, 'wifi_fail');
+      final resFail = await drvFail.applyMacFilter(mode: MacFilterMode.blacklist, macs: [targetMac]);
+      expect(resFail.success, isFalse);
+      expect(resFail.messageAr, contains('wifi='));
+      expect(resFail.messageAr, isNot(contains('wifi=[]')));
+    });
+
+    test('strict firewall MAC filter rejects extra keys and accepts minimal MacAddress item', () async {
+      const targetMac = '26:73:83:8C:4C:F7';
+      String fwMode = 'Disable';
+      List<Map<String, dynamic>> fwItems = [];
+      const forbiddenKeys = {
+        'DeviceName',
+        'FilterMode',
+        'Enable',
+        'Status',
+        'Description',
+        'HostName',
+      };
+
+      final dio = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = _MockAdapter((opts) async {
+          if (opts.uri.path == '/web/v1/setting/firewall/macblackwhileconfig') {
+            if (opts.method == 'GET') {
+              return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'FwMacFilterMode': fwMode}});
+            }
+            fwMode = (opts.data as Map)['FwMacFilterMode'].toString();
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+          }
+          if (opts.uri.path == '/web/v1/setting/firewall/macblackwhilefilter') {
+            if (opts.method == 'GET') {
+              return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Items': fwItems}});
+            }
+            final body = opts.data as Map;
+            if (body.containsKey('Items') && body['Items'] is List) {
+              final items = body['Items'] as List;
+              final clean = items.every(
+                (e) =>
+                    e is Map &&
+                    e.keys.every((k) => !forbiddenKeys.contains(k.toString())) &&
+                    e.containsKey('MacAddress'),
+              );
+              if (clean) {
+                fwItems = items
+                    .map((e) => (e as Map).map((k, v) => MapEntry(k.toString(), v)))
+                    .toList();
+                return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+              }
+              return _jsonResponse({'code': 400, 'msg': 'Unexpected extra field', 'data': {}});
+            }
+            if (body.keys.every((k) => !forbiddenKeys.contains(k.toString())) &&
+                body['MacAddress'] is String) {
+              fwItems = [
+                {'MacAddress': body['MacAddress'].toString()},
+              ];
+              return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+            }
+            return _jsonResponse({'code': 400, 'msg': 'Rejected extra field', 'data': {}});
+          }
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        });
+
+      final drv = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'strict_fw',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio,
+      )..adoptAuthenticatedSession(baseUrl: 'https://192.168.0.1', authToken: 'tok');
+
+      final res = await drv.applyMacFilter(mode: MacFilterMode.blacklist, macs: [targetMac]);
+      expect(res.success, isTrue);
+      expect(fwItems.length, 1);
+      expect(fwItems.first['MacAddress'], targetMac.toLowerCase());
+    });
+
+    test('auto-learned MAC schema deduplicates, persists, replays single-item and band-list templates', () async {
+      SharedPreferences.setMockInitialValues({});
+      final storage = _TestStorage();
+      await storage.init();
+
+      final customSchema = <String, dynamic>{
+        'url': '/web/v1/setting/custom/macacl',
+        'method': 'POST',
+        'macCase': 'hyphen',
+        'bodyTemplate': {'TargetMac': '{{MAC}}', 'Action': 'deny'},
+      };
+      await storage.saveLearnedMacSchema(customSchema);
+      await storage.saveLearnedMacSchema({
+        ...customSchema,
+        'learnedAt': '2026-12-25T12:00:00Z',
+      });
+      final saved = storage.loadLearnedMacSchemas();
+      expect(saved.length, 1);
+      expect(saved.first['url'], '/web/v1/setting/custom/macacl');
+
+      // 1) Replay single-item custom schema FIRST with hyphenated MAC
+      final calls = <String>[];
+      Map<String, dynamic>? capturedSingle;
+      bool customWritten = false;
+      final dio1 = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = _MockAdapter((opts) async {
+          calls.add('${opts.method} ${opts.uri.path}');
+          if (opts.uri.path == '/web/v1/setting/custom/macacl') {
+            capturedSingle = Map<String, dynamic>.from(opts.data as Map);
+            customWritten = true;
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+          }
+          if (opts.uri.path == '/web/v1/setting/firewall/macblackwhilefilter' && opts.method == 'GET') {
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'Items': customWritten
+                    ? [
+                        {'MacAddress': '26:73:83:8C:4C:F7'},
+                      ]
+                    : [],
+              },
+            });
+          }
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        });
+      final drv1 = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'learn_single',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio1,
+        learnedMacSchemas: saved,
+      )..adoptAuthenticatedSession(baseUrl: 'https://192.168.0.1', authToken: 'tok');
+
+      final res1 = await drv1.applyMacFilter(
+        mode: MacFilterMode.blacklist,
+        macs: ['26:73:83:8C:4C:F7'],
+      );
+      expect(
+        res1.success,
+        isTrue,
+        reason: 'msg=${res1.messageAr} calls=$calls captured=$capturedSingle saved=$saved',
+      );
+      expect(calls.first, 'POST /web/v1/setting/custom/macacl');
+      expect(capturedSingle?['TargetMac'], '26-73-83-8c-4c-f7');
+
+      // 2) Replay Settings band-list schema with 2 MACs and updated FilterMode
+      Map<String, dynamic>? capturedBand;
+      List<dynamic> storedSettings = [];
+      final bandSchema = <String, dynamic>{
+        'url': '/web/v1/setting/wifi/macfilterconfig',
+        'method': 'POST',
+        'macCase': 'lower',
+        'bodyTemplate': {
+          'Settings': [
+            {
+              'Band': '2.4G',
+              'FilterMode': 'BlackList',
+              'MacList': ['{{MAC}}'],
+            },
+          ],
+        },
+      };
+      final dio2 = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = _MockAdapter((opts) async {
+          if (opts.uri.path == '/web/v1/setting/wifi/macfilterconfig') {
+            if (opts.method == 'GET') {
+              return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Settings': storedSettings}});
+            }
+            capturedBand = Map<String, dynamic>.from(opts.data as Map);
+            storedSettings = List<dynamic>.from(capturedBand!['Settings'] as List);
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+          }
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        });
+      final drv2 = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'learn_band',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio2,
+        learnedMacSchemas: [bandSchema],
+      )..adoptAuthenticatedSession(baseUrl: 'https://192.168.0.1', authToken: 'tok');
+
+      final res2 = await drv2.applyMacFilter(
+        mode: MacFilterMode.whitelist,
+        macs: ['26:73:83:8C:4C:F7', 'AA:BB:CC:DD:EE:11'],
+      );
+      expect(res2.success, isTrue);
+      final postedFirst = (capturedBand?['Settings'] as List).first as Map;
+      expect(postedFirst['FilterMode'], 'WhiteList');
+      expect(postedFirst['MacList'], ['26:73:83:8c:4c:f7', 'aa:bb:cc:dd:ee:11']);
+    });
+
+    testWidgets('DevicesScreen MAC filter sheet separates online vs offline devices and filters online only', (tester) async {
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues({});
+      final controller = AppController(
+        storage: _TestStorage(),
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+      await tester.runAsync(() async {
+        await controller.launchDemoMode();
+        await controller.applyMacFilter(
+          mode: MacFilterMode.blacklist,
+          macs: ['AA:11:22:33:44:55'],
+        );
+      });
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<AppController>.value(
+          value: controller,
+          child: const MaterialApp(
+            locale: Locale('ar'),
+            supportedLocales: [Locale('ar'), Locale('en')],
+            localizationsDelegates: [
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            home: Scaffold(body: DevicesScreen()),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+
+      await tester.tap(find.text('القائمة البيضاء / السوداء'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('🟢 الأجهزة المتصلة الآن'), findsOneWidget);
+      expect(find.text('متصل الآن'), findsWidgets);
+
+      final sheetScroll = find.descendant(
+        of: find.byType(DraggableScrollableSheet),
+        matching: find.byWidgetPredicate(
+          (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+        ),
+      );
+      await tester.scrollUntilVisible(
+        find.textContaining('⚪ أجهزة غير متصلة / محفوظة'),
+        250,
+        scrollable: sheetScroll,
+      );
+      expect(find.textContaining('⚪ أجهزة غير متصلة / محفوظة'), findsOneWidget);
+
+      await tester.scrollUntilVisible(
+        find.textContaining('المتصلين الآن فقط'),
+        -250,
+        scrollable: sheetScroll,
+      );
+      await tester.tap(find.textContaining('المتصلين الآن فقط'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('🟢 الأجهزة المتصلة الآن'), findsOneWidget);
+      expect(find.textContaining('⚪ أجهزة غير متصلة / محفوظة'), findsNothing);
+
+      await tester.runAsync(() => controller.disconnect());
+      await tester.pump();
+    });
+
+    testWidgets('RouterWebViewScreen renders title and helperMacs copy strip cleanly', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final controller = AppController(
+        storage: _TestStorage(),
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<AppController>.value(
+          value: controller,
+          child: const MaterialApp(
+            locale: Locale('ar'),
+            supportedLocales: [Locale('ar'), Locale('en')],
+            localizationsDelegates: [
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            home: RouterWebViewScreen(
+              initialUrl: 'https://192.168.0.1',
+              helperMacs: ['26:73:83:8C:4C:F7'],
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.text('صفحة الراوتر'), findsOneWidget);
+      expect(find.text('26:73:83:8C:4C:F7'), findsOneWidget);
     });
   });
 }

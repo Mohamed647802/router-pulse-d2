@@ -405,6 +405,61 @@ class _DevicesScreenState extends State<DevicesScreen>
                   label: Text(ar ? 'تطبيق حد السرعة على الراوتر' : 'Apply Speed Limit'),
                 ),
 
+                if (ctrl.capabilities.perDeviceSpeedLimit == FeatureSupport.unsupported) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: AppTheme.warningAmber.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          ar
+                              ? 'تحديد السرعة لكل جهاز يتطلب QoS أو جسر Telnet/SSH مفتوحاً، وهو مغلق في سوفتوير فودافون مصر الحالي. يمكنك تقليل سرعة الراوتر بالكامل عبر 3G أو العودة إلى 4G:'
+                              : 'Per-device speed capping requires HTTP QoS or open Telnet/SSH, which Vodafone Egypt firmware closes. You can throttle the whole router via 3G or switch back to 4G:',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            FilledButton.tonalIcon(
+                              onPressed: () async {
+                                final res = await ctrl.changeNetworkMode('3G_ONLY');
+                                if (ctx.mounted) Navigator.pop(ctx);
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text(ar ? res.messageAr : res.messageEn)),
+                                  );
+                                }
+                              },
+                              icon: const Icon(Icons.network_cell_rounded, size: 16),
+                              label: Text(ar ? 'تقليل السرعة بـ 3G' : 'Switch to 3G'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: () async {
+                                final res = await ctrl.changeNetworkMode('4G_ONLY');
+                                if (ctx.mounted) Navigator.pop(ctx);
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text(ar ? res.messageAr : res.messageEn)),
+                                  );
+                                }
+                              },
+                              icon: const Icon(Icons.four_g_mobiledata_rounded, size: 18),
+                              label: Text(ar ? 'العودة إلى 4G' : 'Back to 4G'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+
                 const SizedBox(height: 12),
 
                 // Block / Unblock Button with Admin Self-Block Warning Dialog
@@ -512,6 +567,7 @@ class _DevicesScreenState extends State<DevicesScreen>
       for (final d in ctrl.devices) d.normalizedMac: d,
     };
     bool applying = false;
+    bool onlineOnly = false;
 
     showModalBottomSheet<void>(
       context: context,
@@ -519,9 +575,19 @@ class _DevicesScreenState extends State<DevicesScreen>
       showDragHandle: true,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setS) {
+          final onlineDevices = ctrl.devices.where((d) => d.isOnline).toList();
+          final offlineDevices = ctrl.devices.where((d) => !d.isOnline).toList();
+          final manualOnlyMacs =
+              selectedMacs.where((m) => !knownMap.containsKey(m)).toList();
           final allMacs = <String>[
-            ...ctrl.devices.map((d) => d.normalizedMac),
-            ...selectedMacs.where((m) => !knownMap.containsKey(m)),
+            ...onlineDevices.map((d) => d.normalizedMac),
+            ...offlineDevices.map((d) => d.normalizedMac),
+            ...manualOnlyMacs,
+          ];
+          final onlineMacs = onlineDevices.map((d) => d.normalizedMac).toList();
+          final offlineEntries = <String>[
+            ...offlineDevices.map((d) => d.normalizedMac),
+            ...manualOnlyMacs,
           ];
 
           Future<void> submit() async {
@@ -634,7 +700,7 @@ class _DevicesScreenState extends State<DevicesScreen>
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 backgroundColor: res.success ? null : AppTheme.warningAmber,
-                duration: Duration(seconds: res.success ? 4 : 7),
+                duration: Duration(seconds: res.success ? 4 : 8),
                 content: Text(ar ? res.messageAr : res.messageEn),
                 action: res.success
                     ? null
@@ -646,6 +712,10 @@ class _DevicesScreenState extends State<DevicesScreen>
                             MaterialPageRoute<void>(
                               builder: (_) => RouterWebViewScreen(
                                 initialUrl: ctrl.activeProfile.baseUrl,
+                                helperMacs: macList,
+                                helperTitle: ar
+                                    ? 'انسخ MAC وأرسله من صفحة الراوتر ليتعلم التطبيق الصيغة'
+                                    : 'Copy MAC & tap Submit once so RouterPulse learns your router format',
                               ),
                             ),
                           );
@@ -655,10 +725,104 @@ class _DevicesScreenState extends State<DevicesScreen>
             );
           }
 
+          Widget buildMacTile(String mac, {required bool isOnlineEntry}) {
+            final d = knownMap[mac];
+            final isAdmin = d?.isAdminDevice ?? false;
+            final isBlocked = d?.isBlocked ?? false;
+            final checked = selectedMacs.contains(mac);
+            final subtitleParts = <String>[
+              if (d != null && d.vendor.isNotEmpty) d.vendor,
+              if (d != null && d.connectionType.isNotEmpty) d.connectionType,
+              if (isOnlineEntry && d != null) '${d.signalDbm} dBm',
+              if (d != null && d.ip.isNotEmpty && d.ip != '—') d.ip,
+              mac,
+            ];
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Material(
+                color: isOnlineEntry
+                    ? AppTheme.successGreen.withValues(alpha: checked ? 0.14 : 0.07)
+                    : Colors.grey.withValues(alpha: 0.06),
+                clipBehavior: Clip.antiAlias,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: BorderSide(
+                    color: isOnlineEntry
+                        ? AppTheme.successGreen.withValues(alpha: checked ? 0.6 : 0.3)
+                        : Colors.grey.withValues(alpha: 0.2),
+                  ),
+                ),
+                child: CheckboxListTile(
+                  dense: true,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  value: checked,
+                  secondary: CircleAvatar(
+                    radius: 17,
+                    backgroundColor: isOnlineEntry
+                        ? AppTheme.successGreen.withValues(alpha: 0.18)
+                        : Colors.grey.withValues(alpha: 0.16),
+                    child: Icon(
+                      d != null ? deviceIconFromKey(d.effectiveIcon) : Icons.devices_other_rounded,
+                      size: 18,
+                      color: isOnlineEntry ? AppTheme.successGreen : Colors.grey,
+                    ),
+                  ),
+                  title: Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        d?.displayName ?? mac,
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 13.5,
+                          color: isOnlineEntry ? null : Colors.grey,
+                        ),
+                      ),
+                      StatusPill(
+                        label: isOnlineEntry
+                            ? (ar ? 'متصل الآن' : 'Online')
+                            : (ar ? 'غير متصل' : 'Offline'),
+                        color: isOnlineEntry ? AppTheme.successGreen : Colors.grey,
+                      ),
+                      if (isAdmin)
+                        StatusPill(
+                          label: ar ? 'أنت (الأدمن)' : 'Your Phone',
+                          color: AppTheme.cyanAccent,
+                        ),
+                      if (isBlocked)
+                        StatusPill(
+                          label: ar ? 'محظور' : 'Blocked',
+                          color: AppTheme.dangerRed,
+                        ),
+                    ],
+                  ),
+                  subtitle: Text(
+                    subtitleParts.join(' • '),
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: isOnlineEntry ? Colors.grey.shade400 : Colors.grey,
+                    ),
+                  ),
+                  onChanged: (v) {
+                    setS(() {
+                      if (v == true) {
+                        selectedMacs.add(mac);
+                      } else {
+                        selectedMacs.remove(mac);
+                      }
+                    });
+                  },
+                ),
+              ),
+            );
+          }
+
           return DraggableScrollableSheet(
             expand: false,
-            initialChildSize: 0.82,
-            maxChildSize: 0.94,
+            initialChildSize: 0.85,
+            maxChildSize: 0.95,
             minChildSize: 0.5,
             builder: (ctx, scrollCtrl) => Padding(
               padding: EdgeInsets.fromLTRB(
@@ -670,157 +834,180 @@ class _DevicesScreenState extends State<DevicesScreen>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text(
-                    ar ? 'إدارة القائمة البيضاء والسوداء (MAC)' : 'Whitelist & Blacklist Manager',
-                    style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
-                  ),
-                  const SizedBox(height: 10),
-                  SegmentedButton<MacFilterMode>(
-                    segments: [
-                      ButtonSegment(
-                        value: MacFilterMode.disabled,
-                        label: Text(ar ? 'معطل' : 'Off'),
-                      ),
-                      ButtonSegment(
-                        value: MacFilterMode.blacklist,
-                        label: Text(ar ? 'سوداء (حظر)' : 'Blacklist'),
-                      ),
-                      ButtonSegment(
-                        value: MacFilterMode.whitelist,
-                        label: Text(ar ? 'بيضاء (سماح)' : 'Whitelist'),
-                      ),
-                    ],
-                    selected: {mode},
-                    onSelectionChanged: (sel) => setS(() => mode = sel.first),
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: (mode == MacFilterMode.whitelist
-                              ? AppTheme.infoBlue
-                              : (mode == MacFilterMode.blacklist
-                                  ? AppTheme.dangerRed
-                                  : Colors.grey))
-                          .withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text(
-                      switch (mode) {
-                        MacFilterMode.disabled => ar
-                            ? 'الفلتر متوقف: يُسمح لجميع الأجهزة بالاتصال بالراوتر.'
-                            : 'Filter off: all devices may connect to the router.',
-                        MacFilterMode.blacklist => ar
-                            ? 'القائمة السوداء (Blacklist): اختر الأجهزة التي تريد حظرها ومنعها من الإنترنت.'
-                            : 'Blacklist: select the devices you want to BLOCK from the router.',
-                        MacFilterMode.whitelist => ar
-                            ? 'القائمة البيضاء (Whitelist): اختر الأجهزة المسموح لها فقط؛ أي جهاز غير مختار سيتم منعه!'
-                            : 'Whitelist: select the ONLY devices allowed to connect; all others are blocked!',
-                      },
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: manualMacCtrl,
-                          decoration: InputDecoration(
-                            labelText: ar ? 'إضافة MAC يدوياً (AA:BB:CC:DD:EE:FF)' : 'Add MAC manually',
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton.tonal(
-                        onPressed: () {
-                          final norm = Formatters.normalizeMac(manualMacCtrl.text);
-                          if (RegExp(r'^[0-9A-F]{2}(:[0-9A-F]{2}){5}$').hasMatch(norm)) {
-                            setS(() {
-                              selectedMacs.add(norm);
-                              manualMacCtrl.clear();
-                            });
-                          } else {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  ar ? 'صيغة MAC غير صحيحة' : 'Invalid MAC address format',
-                                ),
-                              ),
-                            );
-                          }
-                        },
-                        child: Text(ar ? 'إضافة' : 'Add'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    children: [
-                      ActionChip(
-                        label: Text(ar ? 'تحديد الكل' : 'Select All'),
-                        onPressed: () => setS(() => selectedMacs.addAll(allMacs)),
-                      ),
-                      ActionChip(
-                        label: Text(ar ? 'مسح التحديد' : 'Clear'),
-                        onPressed: () => setS(selectedMacs.clear),
-                      ),
-                      if (adminMacs.isNotEmpty)
-                        ActionChip(
-                          label: Text(ar ? 'إضافة جهازي' : 'Add My Phone'),
-                          onPressed: () => setS(() => selectedMacs.addAll(adminMacs)),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
                   Expanded(
-                    child: ListView.builder(
+                    child: ListView(
                       controller: scrollCtrl,
-                      itemCount: allMacs.length,
-                      itemBuilder: (context, idx) {
-                        final mac = allMacs[idx];
-                        final d = knownMap[mac];
-                        final isAdmin = d?.isAdminDevice ?? false;
-                        final checked = selectedMacs.contains(mac);
-                        return CheckboxListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          value: checked,
-                          title: Row(
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  d?.displayName ?? mac,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontWeight: FontWeight.w800),
+                      children: [
+                        Text(
+                          ar ? 'إدارة القائمة البيضاء والسوداء (MAC)' : 'Whitelist & Blacklist Manager',
+                          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+                        ),
+                        const SizedBox(height: 10),
+                        SegmentedButton<MacFilterMode>(
+                          segments: [
+                            ButtonSegment(
+                              value: MacFilterMode.disabled,
+                              label: Text(ar ? 'معطل' : 'Off'),
+                            ),
+                            ButtonSegment(
+                              value: MacFilterMode.blacklist,
+                              label: Text(ar ? 'سوداء (حظر)' : 'Blacklist'),
+                            ),
+                            ButtonSegment(
+                              value: MacFilterMode.whitelist,
+                              label: Text(ar ? 'بيضاء (سماح)' : 'Whitelist'),
+                            ),
+                          ],
+                          selected: {mode},
+                          onSelectionChanged: (sel) => setS(() => mode = sel.first),
+                        ),
+                        const SizedBox(height: 8),
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: (mode == MacFilterMode.whitelist
+                                    ? AppTheme.infoBlue
+                                    : (mode == MacFilterMode.blacklist
+                                        ? AppTheme.dangerRed
+                                        : Colors.grey))
+                                .withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            switch (mode) {
+                              MacFilterMode.disabled => ar
+                                  ? 'الفلتر متوقف: يُسمح لجميع الأجهزة بالاتصال بالراوتر.'
+                                  : 'Filter off: all devices may connect to the router.',
+                              MacFilterMode.blacklist => ar
+                                  ? 'القائمة السوداء (Blacklist): اختر الأجهزة التي تريد حظرها ومنعها من الإنترنت.'
+                                  : 'Blacklist: select the devices you want to BLOCK from the router.',
+                              MacFilterMode.whitelist => ar
+                                  ? 'القائمة البيضاء (Whitelist): اختر الأجهزة المسموح لها فقط؛ أي جهاز غير مختار سيتم منعه!'
+                                  : 'Whitelist: select the ONLY devices allowed to connect; all others are blocked!',
+                            },
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: manualMacCtrl,
+                                decoration: InputDecoration(
+                                  labelText: ar
+                                      ? 'إضافة MAC يدوياً (AA:BB:CC:DD:EE:FF)'
+                                      : 'Add MAC manually',
+                                  isDense: true,
                                 ),
                               ),
-                              if (isAdmin) ...[
-                                const SizedBox(width: 6),
-                                StatusPill(
-                                  label: ar ? 'جهازك (الأدمن)' : 'Your Phone',
-                                  color: AppTheme.successGreen,
-                                ),
-                              ],
-                            ],
+                            ),
+                            const SizedBox(width: 8),
+                            FilledButton.tonal(
+                              onPressed: () {
+                                final norm = Formatters.normalizeMac(manualMacCtrl.text);
+                                if (RegExp(r'^[0-9A-F]{2}(:[0-9A-F]{2}){5}$').hasMatch(norm)) {
+                                  setS(() {
+                                    selectedMacs.add(norm);
+                                    manualMacCtrl.clear();
+                                  });
+                                } else {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        ar ? 'صيغة MAC غير صحيحة' : 'Invalid MAC address format',
+                                      ),
+                                    ),
+                                  );
+                                }
+                              },
+                              child: Text(ar ? 'إضافة' : 'Add'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          children: [
+                            FilterChip(
+                              label: Text(ar ? 'الكل (${allMacs.length})' : 'All (${allMacs.length})'),
+                              selected: !onlineOnly,
+                              onSelected: (_) => setS(() => onlineOnly = false),
+                            ),
+                            FilterChip(
+                              label: Text(
+                                ar
+                                    ? 'المتصلين الآن فقط (${onlineMacs.length})'
+                                    : 'Online Only (${onlineMacs.length})',
+                              ),
+                              selected: onlineOnly,
+                              selectedColor: AppTheme.successGreen.withValues(alpha: 0.25),
+                              onSelected: (_) => setS(() => onlineOnly = true),
+                            ),
+                            ActionChip(
+                              label: Text(ar ? 'تحديد المتصلين الآن' : 'Select Online'),
+                              onPressed: () => setS(() => selectedMacs.addAll(onlineMacs)),
+                            ),
+                            ActionChip(
+                              label: Text(ar ? 'تحديد الكل' : 'Select All'),
+                              onPressed: () => setS(() => selectedMacs.addAll(allMacs)),
+                            ),
+                            ActionChip(
+                              label: Text(ar ? 'مسح التحديد' : 'Clear'),
+                              onPressed: () => setS(selectedMacs.clear),
+                            ),
+                            if (adminMacs.isNotEmpty)
+                              ActionChip(
+                                label: Text(ar ? 'إضافة جهازي' : 'Add My Phone'),
+                                onPressed: () => setS(() => selectedMacs.addAll(adminMacs)),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        if (onlineMacs.isNotEmpty) ...[
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            child: Text(
+                              ar
+                                  ? '🟢 الأجهزة المتصلة الآن (${onlineMacs.length})'
+                                  : '🟢 Currently Online (${onlineMacs.length})',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w900,
+                                fontSize: 13.5,
+                                color: AppTheme.successGreen,
+                              ),
+                            ),
                           ),
-                          subtitle: Text(
-                            d != null ? '${d.ip} • $mac' : mac,
-                            style: const TextStyle(fontSize: 11.5),
+                          for (final mac in onlineMacs) buildMacTile(mac, isOnlineEntry: true),
+                        ],
+                        if (!onlineOnly && offlineEntries.isNotEmpty) ...[
+                          Padding(
+                            padding: const EdgeInsets.only(top: 10, bottom: 6),
+                            child: Text(
+                              ar
+                                  ? '⚪ أجهزة غير متصلة / محفوظة (${offlineEntries.length})'
+                                  : '⚪ Offline / Saved (${offlineEntries.length})',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w800,
+                                fontSize: 13,
+                                color: Colors.grey,
+                              ),
+                            ),
                           ),
-                          onChanged: (v) {
-                            setS(() {
-                              if (v == true) {
-                                selectedMacs.add(mac);
-                              } else {
-                                selectedMacs.remove(mac);
-                              }
-                            });
-                          },
-                        );
-                      },
+                          for (final mac in offlineEntries)
+                            buildMacTile(mac, isOnlineEntry: false),
+                        ],
+                        if (onlineMacs.isEmpty && (onlineOnly || offlineEntries.isEmpty))
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 24),
+                            child: Text(
+                              ar ? 'لا توجد أجهزة متصلة حالياً.' : 'No devices currently online.',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: Colors.grey),
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                   const SizedBox(height: 10),
@@ -896,11 +1083,62 @@ class _DevicesScreenState extends State<DevicesScreen>
                         color: AppTheme.warningAmber.withValues(alpha: 0.14),
                         borderRadius: BorderRadius.circular(10),
                       ),
-                      child: Text(
-                        ar
-                            ? 'تحديد السرعة الفعلي يتطلب تفعيل جسر Telnet (Linux tc) من قسم الأدوات أولاً لأن سوفتوير D2-220G1 لا يوفّر QoS عبر HTTP.'
-                            : 'Genuine speed throttling requires enabling the Telnet Bridge (Linux tc) in Tools because D2-220G1 firmware lacks HTTP QoS.',
-                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            ar
+                                ? 'تحديد السرعة لكل جهاز يتطلب QoS أو جسر Telnet/SSH مفتوحاً، وهو مغلق في سوفتوير فودافون مصر الحالي. إليك بدائل حقيقية تعمل الآن عبر HTTP:'
+                                : 'Per-device Mbps capping requires HTTP QoS or open Telnet/SSH, which Vodafone Egypt firmware closes. Working native HTTP alternatives:',
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              FilledButton.tonalIcon(
+                                onPressed: () async {
+                                  final res = await ctrl.changeNetworkMode('3G_ONLY');
+                                  if (ctx.mounted) Navigator.pop(ctx);
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(content: Text(ar ? res.messageAr : res.messageEn)),
+                                    );
+                                  }
+                                },
+                                icon: const Icon(Icons.network_cell_rounded, size: 16),
+                                label: Text(ar ? 'تقليل السرعة بـ 3G' : 'Switch to 3G'),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: () async {
+                                  final res = await ctrl.changeNetworkMode('4G_ONLY');
+                                  if (ctx.mounted) Navigator.pop(ctx);
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(content: Text(ar ? res.messageAr : res.messageEn)),
+                                    );
+                                  }
+                                },
+                                icon: const Icon(Icons.four_g_mobiledata_rounded, size: 18),
+                                label: Text(ar ? 'العودة إلى 4G' : 'Back to 4G'),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: () async {
+                                  final res = await ctrl.toggleMobileData(false);
+                                  if (ctx.mounted) Navigator.pop(ctx);
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(content: Text(ar ? res.messageAr : res.messageEn)),
+                                    );
+                                  }
+                                },
+                                icon: const Icon(Icons.portable_wifi_off_rounded, size: 16),
+                                label: Text(ar ? 'إيقاف بيانات 4G' : 'Pause 4G Data'),
+                              ),
+                            ],
+                          ),
+                        ],
                       ),
                     ),
                   const SizedBox(height: 12),

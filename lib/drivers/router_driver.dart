@@ -117,6 +117,12 @@ abstract class RouterDriver {
   Future<DriverActionResult> syncScheduledReboot({required bool enabled}) async =>
       DriverActionResult.ok('تم الحفظ محلياً', 'Saved locally');
 
+  void setLearnedMacSchemas(List<Map<String, dynamic>> schemas) {}
+
+  Future<bool?> fetchRouterSshEnabled() async => null;
+  Future<DriverActionResult> setRouterSshEnabled(bool enabled) async =>
+      DriverActionResult.fail('غير مدعوم على هذا الموديل', 'Not supported on this model');
+
   bool get isTelnetBridgeActive => false;
   Future<bool?> fetchRouterTelnetEnabled() async => null;
   Future<DriverActionResult> setRouterTelnetEnabled(bool enabled) async =>

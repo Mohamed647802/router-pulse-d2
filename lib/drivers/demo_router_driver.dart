@@ -30,6 +30,8 @@ class DemoRouterDriver implements RouterDriver {
   bool _ledEnabled = true;
   bool _telnetEnabled = false;
   bool _telnetBridgeActive = false;
+  bool _sshEnabled = false;
+  int _sessionBytes = 128 * 1024 * 1024;
 
   @override
   bool get isTelnetBridgeActive => _telnetBridgeActive;
@@ -277,8 +279,11 @@ class DemoRouterDriver implements RouterDriver {
     // Increment traffic realistically on each poll
     final rxSpeed = _mobileDataEnabled ? (22.0 + _rng.nextDouble() * 34.0) : 0.0;
     final txSpeed = _mobileDataEnabled ? (5.0 + _rng.nextDouble() * 11.0) : 0.0;
-    _totalRxBytes += (rxSpeed * 125000).round();
-    _totalTxBytes += (txSpeed * 125000).round();
+    final rxDelta = (rxSpeed * 125000).round();
+    final txDelta = (txSpeed * 125000).round();
+    _totalRxBytes += rxDelta;
+    _totalTxBytes += txDelta;
+    _sessionBytes += rxDelta + txDelta;
 
     _log('GET', '/cgi-bin/status.cgi', 'rx=${rxSpeed.toStringAsFixed(1)}Mbps tx=${txSpeed.toStringAsFixed(1)}Mbps');
 
@@ -304,6 +309,7 @@ class DemoRouterDriver implements RouterDriver {
       primaryDns: _primaryDns,
       secondaryDns: _secondaryDns,
       upnpEnabled: _upnpEnabled,
+      sessionBytes: _sessionBytes,
     );
   }
 
@@ -700,6 +706,27 @@ class DemoRouterDriver implements RouterDriver {
   }
 
   @override
+  Future<bool?> fetchRouterSshEnabled() async => _sshEnabled;
+
+  @override
+  Future<DriverActionResult> setRouterSshEnabled(bool enabled) async {
+    _sshEnabled = enabled;
+    _log(
+      'POST',
+      '/web/v1/setting/system/devicemanagement/config',
+      '{"SSHServiceEnable":"${enabled ? 'Enable' : 'Disable'}"}',
+    );
+    return DriverActionResult.ok(
+      enabled
+          ? 'تم تفعيل خدمة SSH المحلية (محاكاة LAN منفذ 22)'
+          : 'تم إيقاف خدمة SSH في الراوتر',
+      enabled
+          ? 'LAN SSH service enabled (Demo port 22)'
+          : 'Router SSH service disabled',
+    );
+  }
+
+  @override
   Future<DriverActionResult> activateTelnetBridge({
     required bool enabled,
     int port = 23,
@@ -725,6 +752,9 @@ class DemoRouterDriver implements RouterDriver {
       'Telnet bridge connected (${profile.host}:$port)',
     );
   }
+
+  @override
+  void setLearnedMacSchemas(List<Map<String, dynamic>> schemas) {}
 
   @override
   Future<List<EndpointLogEntry>> probeRouterEndpoints() async {

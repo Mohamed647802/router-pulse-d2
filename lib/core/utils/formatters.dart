@@ -13,7 +13,11 @@ class Formatters {
 
   static String formatGb(double gb) {
     if (gb < 1.0) {
-      return '${(gb * 1024).toStringAsFixed(0)} MB';
+      final mb = gb * 1024;
+      if (mb > 0 && mb < 100) {
+        return '${mb.toStringAsFixed(1)} MB';
+      }
+      return '${mb.toStringAsFixed(0)} MB';
     }
     return '${gb.toStringAsFixed(gb >= 100 ? 1 : 2)} GB';
   }

@@ -20,6 +20,7 @@ class RouterStatus {
   final String primaryDns;
   final String secondaryDns;
   final bool upnpEnabled;
+  final int sessionBytes;
 
   const RouterStatus({
     required this.isOnline,
@@ -43,6 +44,7 @@ class RouterStatus {
     this.primaryDns = '1.1.1.1',
     this.secondaryDns = '1.0.0.1',
     this.upnpEnabled = false,
+    this.sessionBytes = 0,
   });
 
   int get totalWanBytes => totalRxBytes + totalTxBytes;
@@ -70,6 +72,7 @@ class RouterStatus {
     String? primaryDns,
     String? secondaryDns,
     bool? upnpEnabled,
+    int? sessionBytes,
   }) {
     return RouterStatus(
       isOnline: isOnline ?? this.isOnline,
@@ -94,6 +97,7 @@ class RouterStatus {
       primaryDns: primaryDns ?? this.primaryDns,
       secondaryDns: secondaryDns ?? this.secondaryDns,
       upnpEnabled: upnpEnabled ?? this.upnpEnabled,
+      sessionBytes: sessionBytes ?? this.sessionBytes,
     );
   }
 }

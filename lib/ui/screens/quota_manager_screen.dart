@@ -441,6 +441,52 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                   ],
                 ),
                 const SizedBox(height: 8),
+                if ((ctrl.status?.sessionBytes ?? 0) > 0) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: AppTheme.cyanAccent.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.timelapse_rounded, size: 16, color: AppTheme.cyanAccent),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            ar
+                                ? 'الجلسة الحالية (الراوتر): ${Formatters.formatBytes(ctrl.status!.sessionBytes)}'
+                                : 'Current Session (Router): ${Formatters.formatBytes(ctrl.status!.sessionBytes)}',
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        if (todayGb < 0.01 &&
+                            ctrl.status!.sessionBytes > 1024 * 1024)
+                          TextButton(
+                            onPressed: () async {
+                              await ctrl.seedTodayFromSessionBytes();
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      ar
+                                          ? 'تم اعتماد استهلاك الجلسة الحالية ليوم اليوم'
+                                          : 'Applied current session bytes to Today',
+                                    ),
+                                  ),
+                                );
+                              }
+                            },
+                            child: Text(
+                              ar ? 'اعتماد الجلسة لليوم' : 'Use for Today',
+                              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                ],
                 Text(
                   '${DateFormat('yyyy/MM/dd').format(activeStart)}  →  ${DateFormat('yyyy/MM/dd').format(activeEnd)}',
                   style: const TextStyle(fontSize: 12, color: Colors.grey),
@@ -1212,6 +1258,40 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                         : 'This firmware (D2-220G1) only exposes total WAN traffic over HTTP, not per-device byte counters. To measure genuine per-device usage non-destructively, enable the Telnet Bridge (iptables RP_ACCT accounting) under Tools → Telnet Bridge.',
                     style: const TextStyle(fontSize: 12.5, color: Colors.grey),
                   ),
+                  if (ctrl.devices.any((d) => d.isOnline)) ...[
+                    const Divider(height: 18),
+                    Text(
+                      ar ? 'الأجهزة المتصلة حالياً (بيانات الراوتر الحية):' : 'Currently Online Devices (Live Info):',
+                      style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
+                    ),
+                    const SizedBox(height: 6),
+                    for (final d in ctrl.devices.where((d) => d.isOnline))
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: CircleAvatar(
+                          radius: 15,
+                          backgroundColor: AppTheme.successGreen.withValues(alpha: 0.16),
+                          child: Icon(
+                            deviceIconFromKey(d.effectiveIcon),
+                            size: 16,
+                            color: AppTheme.successGreen,
+                          ),
+                        ),
+                        title: Text(
+                          d.displayName,
+                          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                        ),
+                        subtitle: Text(
+                          '${d.connectionType} • ${d.signalDbm} dBm • ${d.ip}',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                        trailing: StatusPill(
+                          label: ar ? 'متصل' : 'Online',
+                          color: AppTheme.successGreen,
+                        ),
+                      ),
+                  ],
                 ],
               ),
             )

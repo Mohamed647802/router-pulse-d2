@@ -7,6 +7,7 @@ class RouterDriverRegistry {
   static RouterDriver create({
     required RouterProfile profile,
     Map<String, String>? endpointOverrides,
+    List<Map<String, dynamic>>? learnedMacSchemas,
   }) {
     switch (profile.driverType) {
       case RouterDriverType.demo:
@@ -15,6 +16,7 @@ class RouterDriverRegistry {
         return GreenpacketD2Driver(
           profile: profile,
           endpointOverrides: endpointOverrides,
+          learnedMacSchemas: learnedMacSchemas,
         );
     }
   }

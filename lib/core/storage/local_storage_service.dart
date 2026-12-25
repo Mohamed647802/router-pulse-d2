@@ -22,6 +22,7 @@ class LocalStorageService {
   static const _appLockEnabledKey = 'app_lock_enabled_v1';
   static const _knownMacsKey = 'known_macs_v1';
   static const _rememberCredsKey = 'remember_creds_v1';
+  static const _learnedMacSchemasKey = 'learned_mac_schemas_v1';
 
   final FlutterSecureStorage _secure = const FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
@@ -391,5 +392,40 @@ class LocalStorageService {
           .map((k, v) => MapEntry(k, v.toString()));
       await saveEndpointOverrides(map);
     }
+  }
+
+  // ---- Auto-Learned MAC Filter Schemas ----
+  List<Map<String, dynamic>> loadLearnedMacSchemas() {
+    final raw = _p.getString(_learnedMacSchemasKey);
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final list = jsonDecode(raw) as List<dynamic>;
+      return list
+          .whereType<Map>()
+          .map((e) => e.map((k, v) => MapEntry(k.toString(), v)))
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> saveLearnedMacSchema(Map<String, dynamic> schema) async {
+    final url = (schema['url'] ?? '').toString().trim();
+    final method = (schema['method'] ?? 'POST').toString().trim().toUpperCase();
+    if (url.isEmpty) return;
+
+    final existing = loadLearnedMacSchemas();
+    existing.removeWhere(
+      (item) =>
+          (item['url'] ?? '').toString().trim() == url &&
+          (item['method'] ?? '').toString().trim().toUpperCase() == method,
+    );
+    existing.insert(0, {
+      ...schema,
+      'url': url,
+      'method': method,
+    });
+    final trimmed = existing.take(10).toList();
+    await _p.setString(_learnedMacSchemasKey, jsonEncode(trimmed));
   }
 }

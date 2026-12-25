@@ -955,6 +955,7 @@ class _TelnetBridgeCard extends StatefulWidget {
 
 class _TelnetBridgeCardState extends State<_TelnetBridgeCard> {
   bool _toggling = false;
+  bool _togglingSsh = false;
 
   Future<void> _onToggle(AppController ctrl, bool value) async {
     if (_toggling) return;
@@ -963,6 +964,22 @@ class _TelnetBridgeCardState extends State<_TelnetBridgeCard> {
     final res = await ctrl.toggleRouterTelnet(value);
     if (!mounted) return;
     setState(() => _toggling = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        backgroundColor: res.success ? AppTheme.successGreen : AppTheme.dangerRed,
+        duration: Duration(seconds: res.success ? 4 : 7),
+        content: Text(ar ? res.messageAr : res.messageEn),
+      ),
+    );
+  }
+
+  Future<void> _onToggleSsh(AppController ctrl, bool value) async {
+    if (_togglingSsh) return;
+    final ar = ctrl.isArabic;
+    setState(() => _togglingSsh = true);
+    final res = await ctrl.toggleRouterSsh(value);
+    if (!mounted) return;
+    setState(() => _togglingSsh = false);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         backgroundColor: res.success ? AppTheme.successGreen : AppTheme.dangerRed,
@@ -1027,6 +1044,29 @@ class _TelnetBridgeCardState extends State<_TelnetBridgeCard> {
             value: ctrl.routerTelnetEnabled ?? false,
             onChanged: _toggling ? null : (v) => _onToggle(ctrl, v),
           ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            secondary: _togglingSsh
+                ? const SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(strokeWidth: 2.4),
+                  )
+                : const Icon(Icons.security_rounded, color: AppTheme.cyanAccent),
+            title: Text(
+              ar
+                  ? 'فحص/تفعيل SSH المحلي (منفذ 22 على LAN فقط)'
+                  : 'Test/Enable LAN SSH (Port 22 Only)',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            subtitle: Text(
+              ar
+                  ? 'يضبط SSHServiceEnable محلياً (مع إبقاء WAN مغلقاً) ويتحقق فعلياً من منفذ 22'
+                  : 'Sets SSHServiceEnable (WAN kept closed) and probes TCP port 22 on LAN',
+            ),
+            value: ctrl.routerSshEnabled ?? false,
+            onChanged: _togglingSsh ? null : (v) => _onToggleSsh(ctrl, v),
+          ),
           Container(
             margin: const EdgeInsets.only(bottom: 8),
             padding: const EdgeInsets.all(10),
@@ -1036,8 +1076,8 @@ class _TelnetBridgeCardState extends State<_TelnetBridgeCard> {
             ),
             child: Text(
               ar
-                  ? 'ملاحظة: بعض إصدارات سوفتوير فودافون مصر تُبقي منفذ 23 مغلقاً حتى بعد قبول الأمر (200 OK). كل المزايا الأساسية (الواي فاي، الأجهزة، القائمة البيضاء/السوداء، SMS، الباقة، DNS) تعمل مباشرةً عبر HTTP بدون الحاجة إلى Telnet.'
-                  : 'Note: Some Vodafone Egypt firmware builds keep port 23 closed even after accepting 200 OK. Core HTTP features (Wi-Fi, Devices, Whitelist/Blacklist, SMS, Quota, DNS) work natively without Telnet.',
+                  ? 'ملاحظة: بعض إصدارات سوفتوير فودافون مصر تُبقي منفذ 23 (Telnet) ومنفذ 22 (SSH) مغلقين حتى بعد قبول الأمر (200 OK). كل المزايا الأساسية (الواي فاي، الأجهزة، القائمة البيضاء/السوداء، SMS، الباقة، DNS) تعمل مباشرةً عبر HTTP بدون الحاجة إلى Telnet.'
+                  : 'Note: Some Vodafone Egypt firmware builds keep port 23 (Telnet) and port 22 (SSH) closed even after accepting 200 OK. Core HTTP features work natively without Telnet.',
               style: const TextStyle(fontSize: 11.5),
             ),
           ),

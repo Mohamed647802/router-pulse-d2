@@ -100,11 +100,18 @@ class AppController extends ChangeNotifier {
   bool? get routerLedEnabled => _routerLedEnabled;
   bool? _routerTelnetEnabled;
   bool? get routerTelnetEnabled => _routerTelnetEnabled;
+  bool? _routerSshEnabled;
+  bool? get routerSshEnabled => _routerSshEnabled;
   bool get isTelnetBridgeActive => _driver?.isTelnetBridgeActive ?? false;
 
   bool _isRefreshing = false;
   int _userActionDepth = 0;
   DateTime? _pausePollingUntil;
+  int _lastTrackedSessionBytes = 0;
+  int _pendingSessionDeltaBytes = 0;
+  List<Map<String, dynamic>> _learnedMacSchemas = [];
+  List<Map<String, dynamic>> get learnedMacSchemas =>
+      List.unmodifiable(_learnedMacSchemas);
   MacFilterState _macFilterState = const MacFilterState();
   MacFilterState get macFilterState => _macFilterState;
   String? _dailyLimitAlertBanner;
@@ -204,6 +211,7 @@ class AppController extends ChangeNotifier {
     _parentalSchedules = List<ParentalSchedule>.from(storage.loadParentalSchedules());
     _autoReboot = storage.loadAutoReboot();
     _endpointOverrides = Map<String, String>.from(storage.loadEndpointOverrides());
+    _learnedMacSchemas = List<Map<String, dynamic>>.from(storage.loadLearnedMacSchemas());
 
     await detectNetworkInfo();
     _initialized = true;
@@ -316,6 +324,7 @@ class AppController extends ChangeNotifier {
       final drv = RouterDriverRegistry.create(
         profile: profile.copyWith(username: username),
         endpointOverrides: _endpointOverrides,
+        learnedMacSchemas: _learnedMacSchemas,
       );
 
       final res = await drv.login(
@@ -428,6 +437,7 @@ class AppController extends ChangeNotifier {
       final drv = RouterDriverRegistry.create(
         profile: updatedProfile,
         endpointOverrides: _endpointOverrides,
+        learnedMacSchemas: _learnedMacSchemas,
       );
       if (drv is GreenpacketD2Driver) {
         drv.adoptAuthenticatedSession(
@@ -470,9 +480,12 @@ class AppController extends ChangeNotifier {
     _portRules = [];
     _routerLedEnabled = null;
     _routerTelnetEnabled = null;
+    _routerSshEnabled = null;
     _isRefreshing = false;
     _userActionDepth = 0;
     _pausePollingUntil = null;
+    _lastTrackedSessionBytes = 0;
+    _pendingSessionDeltaBytes = 0;
     _demoQuotaConfig = null;
     _macFilterState = const MacFilterState();
     _dailyLimitAlertBanner = null;
@@ -610,6 +623,13 @@ class AppController extends ChangeNotifier {
         _routerTelnetEnabled = telnetOn;
         notifyListeners();
       } catch (_) {}
+
+      try {
+        final sshOn = await drv.fetchRouterSshEnabled();
+        if (_driver != drv) return;
+        _routerSshEnabled = sshOn;
+        notifyListeners();
+      } catch (_) {}
     } catch (e) {
       _lastError = e.toString();
       notifyListeners();
@@ -672,23 +692,49 @@ class AppController extends ChangeNotifier {
     final current = quotaConfig;
     final prevDate = current.lastTrackedDate;
     final prevBytes = current.lastTrackedWanBytes;
+    final dayChanged = prevDate != todayKey;
 
-    int deltaBytes = 0;
+    int monthlyDeltaBytes = 0;
     if (prevBytes <= 0 || prevDate.isEmpty) {
       // First anchor only: never dump cumulative monthly total into today
-      deltaBytes = 0;
+      monthlyDeltaBytes = 0;
     } else if (totalBytes >= prevBytes) {
       final rawDelta = totalBytes - prevBytes;
       // Ignore corrupt spike jumps > 500 GB between consecutive polls
-      deltaBytes = rawDelta > maxSinglePollJumpBytes ? 0 : rawDelta;
+      monthlyDeltaBytes = rawDelta > maxSinglePollJumpBytes ? 0 : rawDelta;
     } else {
       // Counter dropped: treat as real reset only when the new reading is small (< 2 GB)
-      deltaBytes = totalBytes < realResetCeilingBytes ? totalBytes : 0;
+      monthlyDeltaBytes = totalBytes < realResetCeilingBytes ? totalBytes : 0;
+    }
+
+    int effectiveDeltaBytes = monthlyDeltaBytes;
+    final sessionBytes = st.sessionBytes;
+    if (dayChanged) {
+      _pendingSessionDeltaBytes = 0;
+    } else if (monthlyDeltaBytes > 0) {
+      effectiveDeltaBytes = monthlyDeltaBytes > _pendingSessionDeltaBytes
+          ? (monthlyDeltaBytes - _pendingSessionDeltaBytes)
+          : 0;
+      _pendingSessionDeltaBytes =
+          (_pendingSessionDeltaBytes - monthlyDeltaBytes).clamp(0, maxSinglePollJumpBytes);
+    } else if (sessionBytes > 0 && sessionBytes <= QuotaConfig.maxSaneWanBytes) {
+      int rawSessionDelta = 0;
+      if (_lastTrackedSessionBytes > 0 && sessionBytes >= _lastTrackedSessionBytes) {
+        final d = sessionBytes - _lastTrackedSessionBytes;
+        if (d <= maxSinglePollJumpBytes) rawSessionDelta = d;
+      }
+      if (rawSessionDelta > 0) {
+        effectiveDeltaBytes = rawSessionDelta;
+        _pendingSessionDeltaBytes =
+            (_pendingSessionDeltaBytes + rawSessionDelta).clamp(0, maxSinglePollJumpBytes);
+      }
+    }
+    if (sessionBytes > 0 && sessionBytes <= QuotaConfig.maxSaneWanBytes) {
+      _lastTrackedSessionBytes = sessionBytes;
     }
 
     final updated = Map<String, double>.from(current.dailyUsageGb);
-    final deltaGb = deltaBytes / (1024 * 1024 * 1024);
-    final dayChanged = prevDate != todayKey;
+    final deltaGb = effectiveDeltaBytes / (1024 * 1024 * 1024);
 
     if (dayChanged && prevDate.isNotEmpty && deltaGb > 0) {
       final prevDay = DateTime.tryParse(prevDate);
@@ -703,17 +749,17 @@ class AppController extends ChangeNotifier {
           final dKey = QuotaConfig.dateKey(prevMidnight!.add(Duration(days: i)));
           final existing = updated[dKey] ?? 0.0;
           final next = (existing + perDay).clamp(0.0, QuotaConfig.maxSaneDailyGb);
-          updated[dKey] = double.parse(next.toStringAsFixed(3));
+          updated[dKey] = double.parse(next.toStringAsFixed(6));
         }
       } else {
         final prevTodayGb = updated[todayKey] ?? 0.0;
         final next = (prevTodayGb + deltaGb).clamp(0.0, QuotaConfig.maxSaneDailyGb);
-        updated[todayKey] = double.parse(next.toStringAsFixed(3));
+        updated[todayKey] = double.parse(next.toStringAsFixed(6));
       }
     } else {
       final prevTodayGb = updated[todayKey] ?? 0.0;
       final next = (prevTodayGb + deltaGb).clamp(0.0, QuotaConfig.maxSaneDailyGb);
-      updated[todayKey] = double.parse(next.toStringAsFixed(3));
+      updated[todayKey] = double.parse(next.toStringAsFixed(6));
     }
 
     var nextConfig = current.copyWith(
@@ -726,7 +772,7 @@ class AppController extends ChangeNotifier {
       _demoQuotaConfig = nextConfig;
     } else {
       _quotaConfig = nextConfig;
-      final shouldPersist = deltaBytes > 0 ||
+      final shouldPersist = effectiveDeltaBytes > 0 ||
           dayChanged ||
           _lastQuotaPersistTime == null ||
           now.difference(_lastQuotaPersistTime!).inSeconds >= 30;
@@ -1192,6 +1238,8 @@ class AppController extends ChangeNotifier {
       lastTrackedDate: todayKey,
       lastDailyActionTriggeredDate: '',
     );
+    _lastTrackedSessionBytes = _status?.sessionBytes ?? 0;
+    _pendingSessionDeltaBytes = 0;
     _dailyLimitAlertBanner = null;
     if (isDemoMode) {
       _demoQuotaConfig = next;
@@ -1200,6 +1248,37 @@ class AppController extends ChangeNotifier {
     }
     _quotaConfig = next;
     await storage.saveQuotaConfig(_quotaConfig);
+    notifyListeners();
+  }
+
+  Future<void> seedTodayFromSessionBytes() async {
+    final sessionBytes = _status?.sessionBytes ?? 0;
+    if (sessionBytes <= 0 || sessionBytes > QuotaConfig.maxSaneWanBytes) return;
+    final todayKey = QuotaConfig.dateKey(DateTime.now());
+    final sessionGb = double.parse(
+      (sessionBytes / (1024 * 1024 * 1024))
+          .clamp(0.0, QuotaConfig.maxSaneDailyGb)
+          .toStringAsFixed(6),
+    );
+    final updated = Map<String, double>.from(quotaConfig.dailyUsageGb);
+    updated[todayKey] = sessionGb;
+    final next = quotaConfig.copyWith(dailyUsageGb: updated);
+    _lastTrackedSessionBytes = sessionBytes;
+    _pendingSessionDeltaBytes = sessionBytes;
+    if (isDemoMode) {
+      _demoQuotaConfig = next;
+      notifyListeners();
+      return;
+    }
+    _quotaConfig = next;
+    await storage.saveQuotaConfig(_quotaConfig);
+    notifyListeners();
+  }
+
+  Future<void> saveLearnedMacSchema(Map<String, dynamic> schema) async {
+    await storage.saveLearnedMacSchema(schema);
+    _learnedMacSchemas = List<Map<String, dynamic>>.from(storage.loadLearnedMacSchemas());
+    _driver?.setLearnedMacSchemas(_learnedMacSchemas);
     notifyListeners();
   }
 
@@ -1359,6 +1438,24 @@ class AppController extends ChangeNotifier {
       } else {
         try {
           _routerTelnetEnabled = await _driver!.fetchRouterTelnetEnabled();
+        } catch (_) {}
+      }
+      notifyListeners();
+      return res;
+    });
+  }
+
+  Future<DriverActionResult> toggleRouterSsh(bool enabled) async {
+    if (_driver == null) {
+      return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
+    }
+    return _runUserAction(() async {
+      final res = await _driver!.setRouterSshEnabled(enabled);
+      if (res.success) {
+        _routerSshEnabled = enabled;
+      } else {
+        try {
+          _routerSshEnabled = await _driver!.fetchRouterSshEnabled();
         } catch (_) {}
       }
       notifyListeners();
