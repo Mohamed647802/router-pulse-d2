@@ -246,10 +246,11 @@ class DemoRouterDriver implements RouterDriver {
     required String username,
     required String password,
     String? telnetPassword,
+    bool forceLogin = false,
   }) async {
     await Future<void>.delayed(const Duration(milliseconds: 350));
     _authenticated = true;
-    _log('POST', '/cgi-bin/login.cgi', '{"result":"ok","model":"D2-220G1"}');
+    _log('POST', '/web/v1/user/login', '{"code":200,"data":{"Authorization":"demo-token"}}');
     return DriverActionResult.ok(
       'تم تشغيل الوضع التجريبي لراوتر Vodafone D2-220G1',
       'Demo mode active for Vodafone D2-220G1',

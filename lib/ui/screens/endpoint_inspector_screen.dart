@@ -9,7 +9,9 @@ import '../../providers/app_controller.dart';
 import '../widgets/common_widgets.dart';
 
 class EndpointInspectorScreen extends StatefulWidget {
-  const EndpointInspectorScreen({super.key});
+  final String? targetHost;
+
+  const EndpointInspectorScreen({super.key, this.targetHost});
 
   @override
   State<EndpointInspectorScreen> createState() => _EndpointInspectorScreenState();
@@ -41,7 +43,9 @@ class _EndpointInspectorScreenState extends State<EndpointInspectorScreen> {
 
   Future<void> _runProbe() async {
     setState(() => _probing = true);
-    await context.read<AppController>().runEndpointProbe();
+    await context.read<AppController>().runEndpointProbe(
+          targetHost: widget.targetHost,
+        );
     if (mounted) setState(() => _probing = false);
   }
 
@@ -69,12 +73,13 @@ class _EndpointInspectorScreenState extends State<EndpointInspectorScreen> {
   }
 
   void _copyDiagnosticsReport(AppController ctrl) {
-    final logs = ctrl.driver?.inspectorLogs ?? [];
+    final logs = ctrl.inspectorLogs;
     final report = {
+      'targetHost': widget.targetHost ?? ctrl.activeProfile.host,
       'router': ctrl.activeProfile.toJson(),
       'demoMode': ctrl.isDemoMode,
       'endpointOverrides': ctrl.endpointOverrides,
-      'logs': logs.take(40).map((e) => e.toJson()).toList(),
+      'logs': logs.take(60).map((e) => e.toJson()).toList(),
     };
     final jsonStr = const JsonEncoder.withIndent('  ').convert(report);
     Clipboard.setData(ClipboardData(text: jsonStr));
@@ -93,7 +98,7 @@ class _EndpointInspectorScreenState extends State<EndpointInspectorScreen> {
   Widget build(BuildContext context) {
     final ctrl = context.watch<AppController>();
     final ar = ctrl.isArabic;
-    final logs = ctrl.driver?.inspectorLogs ?? [];
+    final logs = ctrl.inspectorLogs;
 
     return DefaultTabController(
       length: 2,

@@ -1,3 +1,7 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -6,7 +10,9 @@ import 'package:router_pulse/app.dart';
 import 'package:router_pulse/core/storage/local_storage_service.dart';
 import 'package:router_pulse/core/utils/oui_vendor_lookup.dart';
 import 'package:router_pulse/drivers/demo_router_driver.dart';
+import 'package:router_pulse/drivers/greenpacket_d2_driver.dart';
 import 'package:router_pulse/models/quota_config.dart';
+import 'package:router_pulse/models/router_profile.dart';
 import 'package:router_pulse/models/wifi_config.dart';
 import 'package:router_pulse/providers/app_controller.dart';
 import 'package:router_pulse/services/network_discovery_service.dart';
@@ -16,8 +22,8 @@ class _TestNetworkDiscovery extends NetworkDiscoveryService {
   @override
   Future<LocalNetworkInfo> detectLocalNetwork() async {
     return const LocalNetworkInfo(
-      gatewayIp: '192.168.1.1',
-      deviceIp: '192.168.1.101',
+      gatewayIp: '192.168.0.1',
+      deviceIp: '192.168.0.101',
       wifiSsid: 'Vodafone_Home_4G',
     );
   }
@@ -53,7 +59,193 @@ class _TestStorage extends LocalStorageService {
   Future<String?> getAppPin() async => _secrets['pin'];
 }
 
+class _MockAdapter implements HttpClientAdapter {
+  final Future<ResponseBody> Function(RequestOptions options) handler;
+  final List<String> requestedPaths = [];
+
+  _MockAdapter(this.handler);
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) {
+    requestedPaths.add('${options.method} ${options.uri.path}');
+    return handler(options);
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+ResponseBody _jsonResponse(Map<String, dynamic> body, {int status = 200}) {
+  return ResponseBody.fromString(
+    jsonEncode(body),
+    status,
+    headers: {
+      Headers.contentTypeHeader: [Headers.jsonContentType],
+    },
+  );
+}
+
+ResponseBody _htmlResponse(String html, {int status = 200}) {
+  return ResponseBody.fromString(
+    html,
+    status,
+    headers: {
+      Headers.contentTypeHeader: ['text/html'],
+    },
+  );
+}
+
 void main() {
+  group('GreenpacketD2Driver parsers & login validation', () {
+    test('parseTrafficBytes parses human-readable GB/MB/KB/TB strings', () {
+      expect(
+        GreenpacketD2Driver.parseTrafficBytes('46.744GB'),
+        closeTo(46.744 * 1024 * 1024 * 1024, 1024),
+      );
+      expect(
+        GreenpacketD2Driver.parseTrafficBytes('512 MB'),
+        512 * 1024 * 1024,
+      );
+      expect(GreenpacketD2Driver.parseTrafficBytes('800KB'), 800 * 1024);
+      expect(
+        GreenpacketD2Driver.parseTrafficBytes('1.5 TB'),
+        (1.5 * 1024 * 1024 * 1024 * 1024).round(),
+      );
+      expect(GreenpacketD2Driver.parseTrafficBytes('-'), 0);
+    });
+
+    test('parseUptimeDuration parses Greenpacket duration strings and clock format', () {
+      expect(
+        GreenpacketD2Driver.parseUptimeDuration('4days 19hours 6mins'),
+        const Duration(days: 4, hours: 19, minutes: 6),
+      );
+      expect(
+        GreenpacketD2Driver.parseUptimeDuration('02:15:30'),
+        const Duration(hours: 2, minutes: 15, seconds: 30),
+      );
+      expect(
+        GreenpacketD2Driver.parseUptimeDuration(3600),
+        const Duration(hours: 1),
+      );
+    });
+
+    test('logs in with Greenpacket /web/v1/ JSON envelope and Authorization token', () async {
+      final adapter = _MockAdapter((opts) async {
+        if (opts.uri.path == '/web/v1/user/login') {
+          return _jsonResponse({
+            'code': 200,
+            'msg': 'ok',
+            'data': {'Authorization': 'gp-secret-token'},
+          });
+        }
+        return _jsonResponse({'code': 404, 'msg': 'not found'}, status: 404);
+      });
+      final dio = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapter;
+
+      final drv = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 't1',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio,
+      );
+
+      final res = await drv.login(username: 'Vodafone', password: 'secret');
+      expect(res.success, isTrue);
+      expect(drv.isAuthenticated, isTrue);
+      expect(adapter.requestedPaths.first, 'POST /web/v1/user/login');
+    });
+
+    test('detects active session conflict on Greenpacket /web/v1/ login', () async {
+      final adapter = _MockAdapter((opts) async {
+        if (opts.uri.path == '/web/v1/user/login') {
+          return _jsonResponse({
+            'code': 1002,
+            'msg': 'Another user is already logged in',
+          });
+        }
+        return _jsonResponse({'code': 404}, status: 404);
+      });
+      final dio = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapter;
+
+      final drv = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 't2',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio,
+      );
+
+      final res = await drv.login(username: 'Vodafone', password: 'secret');
+      expect(res.success, isFalse);
+      expect(res.sessionConflict, isTrue);
+      expect(drv.isAuthenticated, isFalse);
+    });
+
+    test('stops immediately on wrong-password JSON error without retrying other endpoints', () async {
+      final adapter = _MockAdapter((opts) async {
+        return _jsonResponse({
+          'code': 401,
+          'msg': 'Invalid password',
+        });
+      });
+      final dio = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapter;
+
+      final drv = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 't3',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio,
+      );
+
+      final res = await drv.login(username: 'Vodafone', password: 'wrong');
+      expect(res.success, isFalse);
+      expect(res.sessionConflict, isFalse);
+      expect(res.messageEn, contains('Invalid password'));
+      expect(adapter.requestedPaths, ['POST /web/v1/user/login']);
+    });
+
+    test('never false-positives on plain 200 OK HTML login page', () async {
+      final adapter = _MockAdapter((opts) async {
+        return _htmlResponse('<html><body><form>Login</form></body></html>');
+      });
+      final dio = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapter;
+
+      final drv = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 't4',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio,
+      );
+
+      final res = await drv.login(username: 'Vodafone', password: 'secret');
+      expect(res.success, isFalse);
+      expect(drv.isAuthenticated, isFalse);
+    });
+  });
+
   group('QuotaConfig flexible billing cycle math', () {
     test('automatically computes active cycle, remaining GB, daily budget, and alerts', () {
       final config = QuotaConfig(

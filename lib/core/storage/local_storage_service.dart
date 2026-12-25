@@ -42,7 +42,9 @@ class LocalStorageService {
   // ---- Secure Credentials ----
   Future<void> saveRouterPassword(String profileId, String password) async {
     try {
-      await _secure.write(key: 'rp_pass_$profileId', value: password);
+      await _secure
+          .write(key: 'rp_pass_$profileId', value: password)
+          .timeout(const Duration(seconds: 2));
     } catch (_) {
       await _p.setString('rp_pass_fallback_$profileId', password);
     }
@@ -50,7 +52,9 @@ class LocalStorageService {
 
   Future<String?> getRouterPassword(String profileId) async {
     try {
-      return await _secure.read(key: 'rp_pass_$profileId');
+      return await _secure
+          .read(key: 'rp_pass_$profileId')
+          .timeout(const Duration(seconds: 2));
     } catch (_) {
       return _p.getString('rp_pass_fallback_$profileId');
     }
@@ -58,7 +62,9 @@ class LocalStorageService {
 
   Future<void> saveTelnetPassword(String profileId, String password) async {
     try {
-      await _secure.write(key: 'rp_telnet_$profileId', value: password);
+      await _secure
+          .write(key: 'rp_telnet_$profileId', value: password)
+          .timeout(const Duration(seconds: 2));
     } catch (_) {
       await _p.setString('rp_telnet_fallback_$profileId', password);
     }
@@ -66,7 +72,9 @@ class LocalStorageService {
 
   Future<String?> getTelnetPassword(String profileId) async {
     try {
-      return await _secure.read(key: 'rp_telnet_$profileId');
+      return await _secure
+          .read(key: 'rp_telnet_$profileId')
+          .timeout(const Duration(seconds: 2));
     } catch (_) {
       return _p.getString('rp_telnet_fallback_$profileId');
     }
@@ -74,8 +82,12 @@ class LocalStorageService {
 
   Future<void> deleteRouterPassword(String profileId) async {
     try {
-      await _secure.delete(key: 'rp_pass_$profileId');
-      await _secure.delete(key: 'rp_telnet_$profileId');
+      await _secure
+          .delete(key: 'rp_pass_$profileId')
+          .timeout(const Duration(seconds: 2));
+      await _secure
+          .delete(key: 'rp_telnet_$profileId')
+          .timeout(const Duration(seconds: 2));
     } catch (_) {}
     await _p.remove('rp_pass_fallback_$profileId');
     await _p.remove('rp_telnet_fallback_$profileId');
@@ -83,7 +95,9 @@ class LocalStorageService {
 
   Future<void> saveAppPin(String pin) async {
     try {
-      await _secure.write(key: 'rp_app_pin', value: pin);
+      await _secure
+          .write(key: 'rp_app_pin', value: pin)
+          .timeout(const Duration(seconds: 2));
     } catch (_) {
       await _p.setString('rp_app_pin_fallback', pin);
     }
@@ -91,7 +105,9 @@ class LocalStorageService {
 
   Future<String?> getAppPin() async {
     try {
-      return await _secure.read(key: 'rp_app_pin');
+      return await _secure
+          .read(key: 'rp_app_pin')
+          .timeout(const Duration(seconds: 2));
     } catch (_) {
       return _p.getString('rp_app_pin_fallback');
     }
@@ -105,8 +121,9 @@ class LocalStorageService {
         RouterProfile(
           id: 'vodafone_home',
           name: 'راوتر فودافون البيت (D2-220G1)',
-          host: '192.168.1.1',
-          username: 'admin',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
           driverType: RouterDriverType.greenpacketD2,
         ),
       ];
@@ -121,8 +138,9 @@ class LocalStorageService {
         RouterProfile(
           id: 'vodafone_home',
           name: 'راوتر فودافون البيت (D2-220G1)',
-          host: '192.168.1.1',
-          username: 'admin',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
           driverType: RouterDriverType.greenpacketD2,
         ),
       ];

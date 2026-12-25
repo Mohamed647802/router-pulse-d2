@@ -11,11 +11,13 @@ class DriverActionResult {
   final bool success;
   final String messageAr;
   final String messageEn;
+  final bool sessionConflict;
 
   const DriverActionResult({
     required this.success,
     required this.messageAr,
     required this.messageEn,
+    this.sessionConflict = false,
   });
 
   factory DriverActionResult.ok(String ar, String en) =>
@@ -23,6 +25,14 @@ class DriverActionResult {
 
   factory DriverActionResult.fail(String ar, String en) =>
       DriverActionResult(success: false, messageAr: ar, messageEn: en);
+
+  factory DriverActionResult.conflict(String ar, String en) =>
+      DriverActionResult(
+        success: false,
+        messageAr: ar,
+        messageEn: en,
+        sessionConflict: true,
+      );
 }
 
 /// Extensible RouterDriver interface.
@@ -38,6 +48,7 @@ abstract class RouterDriver {
     required String username,
     required String password,
     String? telnetPassword,
+    bool forceLogin = false,
   });
 
   Future<void> logout();

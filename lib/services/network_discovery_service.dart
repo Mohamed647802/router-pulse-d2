@@ -21,27 +21,46 @@ class NetworkDiscoveryService {
   Future<LocalNetworkInfo> detectLocalNetwork() async {
     if (kIsWeb) {
       return const LocalNetworkInfo(
-        gatewayIp: '192.168.1.1',
+        gatewayIp: '192.168.0.1',
         deviceIp: null,
         wifiSsid: null,
       );
     }
     try {
-      final gw = await _info.getWifiGatewayIP();
-      final ip = await _info.getWifiIP();
-      final rawSsid = await _info.getWifiName();
-      final bssid = await _info.getWifiBSSID();
+      String? gw;
+      String? ip;
+      String? rawSsid;
+      String? bssid;
+
+      try {
+        gw = await _info.getWifiGatewayIP().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      try {
+        ip = await _info.getWifiIP().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      try {
+        rawSsid = await _info.getWifiName().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      try {
+        bssid = await _info.getWifiBSSID().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+
       final cleanSsid = rawSsid?.replaceAll('"', '');
+      final validGw =
+          (gw != null && gw.isNotEmpty && gw != '0.0.0.0') ? gw : '192.168.0.1';
+      final validIp = (ip != null && ip.isNotEmpty && ip != '0.0.0.0') ? ip : null;
       return LocalNetworkInfo(
-        gatewayIp: (gw != null && gw.isNotEmpty) ? gw : '192.168.1.1',
-        deviceIp: ip,
-        wifiSsid: (cleanSsid != null && cleanSsid != '<unknown ssid>')
+        gatewayIp: validGw,
+        deviceIp: validIp,
+        wifiSsid: (cleanSsid != null &&
+                cleanSsid.isNotEmpty &&
+                cleanSsid != '<unknown ssid>')
             ? cleanSsid
             : null,
         wifiBssid: bssid,
       );
     } catch (_) {
-      return const LocalNetworkInfo(gatewayIp: '192.168.1.1');
+      return const LocalNetworkInfo(gatewayIp: '192.168.0.1');
     }
   }
 }

@@ -73,6 +73,13 @@ class AppController extends ChangeNotifier {
   bool get loading => _loading;
   String? _lastError;
   String? get lastError => _lastError;
+  bool _sessionConflict = false;
+  bool get sessionConflict => _sessionConflict;
+  List<EndpointLogEntry> _lastProbeLogs = [];
+  List<EndpointLogEntry> get inspectorLogs =>
+      _driver != null && _driver!.inspectorLogs.isNotEmpty
+          ? _driver!.inspectorLogs
+          : List.unmodifiable(_lastProbeLogs);
 
   RouterStatus? _status;
   RouterStatus? get status => _status;
@@ -239,9 +246,11 @@ class AppController extends ChangeNotifier {
     required String password,
     String? telnetPassword,
     bool rememberCredentials = true,
+    bool forceLogin = false,
   }) async {
     _loading = true;
     _lastError = null;
+    _sessionConflict = false;
     notifyListeners();
 
     try {
@@ -258,21 +267,39 @@ class AppController extends ChangeNotifier {
         username: username,
         password: password,
         telnetPassword: telnetPassword,
+        forceLogin: forceLogin,
       );
+
+      _lastProbeLogs = List<EndpointLogEntry>.from(drv.inspectorLogs);
 
       if (res.success) {
         _driver = drv;
         _lastLoginPassword = password;
+        _sessionConflict = false;
+        _lastError = null;
         if (rememberCredentials && !drv.isDemo) {
-          await storage.saveRouterPassword(profile.id, password);
+          unawaited(storage.saveRouterPassword(profile.id, password));
           if (telnetPassword != null && telnetPassword.isNotEmpty) {
-            await storage.saveTelnetPassword(profile.id, telnetPassword);
+            unawaited(storage.saveTelnetPassword(profile.id, telnetPassword));
           }
         }
-        await refreshAll();
+        // Transition to HomeShell immediately without waiting for 7 router requests
+        _loading = false;
+        notifyListeners();
         _startBackgroundPolling();
+        unawaited(refreshAll());
       } else {
-        _lastError = isArabic ? res.messageAr : res.messageEn;
+        _sessionConflict = res.sessionConflict;
+        var msg = isArabic ? res.messageAr : res.messageEn;
+        final isUnreachable = msg.contains('تعذر الوصول') ||
+            msg.toLowerCase().contains('could not reach') ||
+            msg.toLowerCase().contains('timeout');
+        if (isUnreachable) {
+          msg += isArabic
+              ? '\n💡 نصيحة: أغلق بيانات الهاتف (4G) مؤقتاً حتى يوجّه أندرويد الاتصال إلى واي فاي الراوتر.'
+              : '\n💡 Tip: Temporarily turn off mobile data so Android routes traffic to the router Wi-Fi.';
+        }
+        _lastError = msg;
       }
       return res;
     } finally {
@@ -284,6 +311,7 @@ class AppController extends ChangeNotifier {
   Future<DriverActionResult> launchDemoMode() async {
     _loading = true;
     _lastError = null;
+    _sessionConflict = false;
     notifyListeners();
     try {
       final demo = DemoRouterDriver();
@@ -325,6 +353,8 @@ class AppController extends ChangeNotifier {
     _smsInbox = [];
     _trafficHistory.clear();
     _newlyDetectedDevices = [];
+    _sessionConflict = false;
+    _lastError = null;
     notifyListeners();
   }
 
@@ -350,29 +380,56 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> refreshAll() async {
-    if (_driver == null) return;
+    final drv = _driver;
+    if (drv == null) return;
     try {
-      final results = await Future.wait([
-        _driver!.fetchStatus(),
-        _driver!.fetchLteSignal(),
-        _driver!.fetchConnectedDevices(),
-        _driver!.fetchWifiConfig(),
-        _driver!.fetchSmsInbox(),
-        _driver!.fetchStaticDhcpLeases(),
-        _driver!.fetchPortForwardRules(),
-      ]);
+      // Gentle sequential / paired fetches to avoid overloading embedded router HTTP servers
+      try {
+        final pair1 = await Future.wait([
+          drv.fetchStatus(),
+          drv.fetchLteSignal(),
+        ]);
+        if (_driver != drv) return;
+        _status = pair1[0] as RouterStatus;
+        _lteSignal = pair1[1] as LteSignalInfo;
+        _recordTrafficPoint(_status!);
+        _updateTodayDailyUsage(_status!);
+        notifyListeners();
+      } catch (e) {
+        _lastError = e.toString();
+      }
 
-      _status = results[0] as RouterStatus;
-      _lteSignal = results[1] as LteSignalInfo;
-      _processDevices(results[2] as List<ConnectedDevice>);
-      _wifiConfig = results[3] as WifiConfig;
-      _smsInbox = results[4] as List<SmsMessage>;
-      _staticLeases = results[5] as List<StaticDhcpLease>;
-      _portRules = results[6] as List<PortForwardRule>;
+      try {
+        final devs = await drv.fetchConnectedDevices();
+        if (_driver != drv) return;
+        _processDevices(devs);
+        notifyListeners();
+      } catch (_) {}
 
-      _recordTrafficPoint(_status!);
-      _updateTodayDailyUsage(_status!);
-      notifyListeners();
+      try {
+        final wifi = await drv.fetchWifiConfig();
+        if (_driver != drv) return;
+        _wifiConfig = wifi;
+        notifyListeners();
+      } catch (_) {}
+
+      try {
+        final sms = await drv.fetchSmsInbox();
+        if (_driver != drv) return;
+        _smsInbox = sms;
+        notifyListeners();
+      } catch (_) {}
+
+      try {
+        final netPair = await Future.wait([
+          drv.fetchStaticDhcpLeases(),
+          drv.fetchPortForwardRules(),
+        ]);
+        if (_driver != drv) return;
+        _staticLeases = netPair[0] as List<StaticDhcpLease>;
+        _portRules = netPair[1] as List<PortForwardRule>;
+        notifyListeners();
+      } catch (_) {}
     } catch (e) {
       _lastError = e.toString();
       notifyListeners();
@@ -735,9 +792,36 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<List<EndpointLogEntry>> runEndpointProbe() async {
-    if (_driver == null) return [];
-    final res = await _driver!.probeRouterEndpoints();
+  Future<List<EndpointLogEntry>> runEndpointProbe({String? targetHost}) async {
+    if (_driver != null && (targetHost == null || targetHost.trim().isEmpty)) {
+      final res = await _driver!.probeRouterEndpoints();
+      _lastProbeLogs = List<EndpointLogEntry>.from(_driver!.inspectorLogs);
+      notifyListeners();
+      return res;
+    }
+    return probeTargetHost(
+      (targetHost != null && targetHost.trim().isNotEmpty)
+          ? targetHost.trim()
+          : _activeProfile.host,
+      useHttps: _activeProfile.useHttps,
+    );
+  }
+
+  Future<List<EndpointLogEntry>> probeTargetHost(
+    String host, {
+    bool useHttps = true,
+  }) async {
+    final probeProfile = _activeProfile.copyWith(
+      host: host,
+      useHttps: useHttps,
+      driverType: RouterDriverType.greenpacketD2,
+    );
+    final tempDriver = RouterDriverRegistry.create(
+      profile: probeProfile,
+      endpointOverrides: _endpointOverrides,
+    );
+    final res = await tempDriver.probeRouterEndpoints();
+    _lastProbeLogs = List<EndpointLogEntry>.from(tempDriver.inspectorLogs);
     notifyListeners();
     return res;
   }

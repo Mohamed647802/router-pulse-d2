@@ -6,6 +6,7 @@ import '../../core/theme/app_theme.dart';
 import '../../models/router_profile.dart';
 import '../../providers/app_controller.dart';
 import '../widgets/common_widgets.dart';
+import 'endpoint_inspector_screen.dart';
 import 'router_webview_screen.dart';
 
 class LoginScreen extends StatefulWidget {
@@ -22,7 +23,7 @@ class _LoginScreenState extends State<LoginScreen> {
   final _passCtrl = TextEditingController();
   final _telnetPassCtrl = TextEditingController();
 
-  bool _useHttps = false;
+  bool _useHttps = true;
   bool _remember = true;
   bool _obscure = true;
   bool _enableTelnet = false;
@@ -55,6 +56,9 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  String get _currentHost =>
+      _hostCtrl.text.trim().isEmpty ? '192.168.0.1' : _hostCtrl.text.trim();
+
   Future<void> _autoDetect() async {
     setState(() => _detecting = true);
     final ctrl = context.read<AppController>();
@@ -71,17 +75,17 @@ class _LoginScreenState extends State<LoginScreen> {
       SnackBar(
         content: Text(
           ar
-              ? 'تم اكتشاف العنوان: ${info.gatewayIp ?? "192.168.1.1"}${info.wifiSsid != null ? " (شبكة: ${info.wifiSsid})" : ""}'
-              : 'Detected Gateway: ${info.gatewayIp ?? "192.168.1.1"}${info.wifiSsid != null ? " (Wi-Fi: ${info.wifiSsid})" : ""}',
+              ? 'تم اكتشاف العنوان: ${info.gatewayIp ?? "192.168.0.1"}${info.wifiSsid != null ? " (شبكة: ${info.wifiSsid})" : ""}'
+              : 'Detected Gateway: ${info.gatewayIp ?? "192.168.0.1"}${info.wifiSsid != null ? " (Wi-Fi: ${info.wifiSsid})" : ""}',
         ),
       ),
     );
   }
 
-  Future<void> _handleLogin() async {
+  Future<void> _handleLogin({bool forceLogin = false}) async {
     final ctrl = context.read<AppController>();
-    final host = _hostCtrl.text.trim().isEmpty ? '192.168.1.1' : _hostCtrl.text.trim();
-    final user = _userCtrl.text.trim().isEmpty ? 'admin' : _userCtrl.text.trim();
+    final host = _currentHost;
+    final user = _userCtrl.text.trim().isEmpty ? 'Vodafone' : _userCtrl.text.trim();
     final profile = ctrl.activeProfile.copyWith(
       name: _nameCtrl.text.trim().isEmpty ? 'Vodafone D2-220G1' : _nameCtrl.text.trim(),
       host: host,
@@ -97,25 +101,47 @@ class _LoginScreenState extends State<LoginScreen> {
       password: _passCtrl.text,
       telnetPassword: _enableTelnet ? _telnetPassCtrl.text : null,
       rememberCredentials: _remember,
+      forceLogin: forceLogin,
     );
 
     if (!mounted) return;
     if (!res.success) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          backgroundColor: AppTheme.dangerRed,
+          backgroundColor: res.sessionConflict
+              ? AppTheme.warningAmber
+              : AppTheme.dangerRed,
           content: Text(ctrl.isArabic ? res.messageAr : res.messageEn),
         ),
       );
     }
   }
 
+  void _openInspector() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => EndpointInspectorScreen(targetHost: _currentHost),
+      ),
+    );
+  }
+
+  void _openWebView() {
+    final cleanHost = _currentHost
+        .replaceFirst(RegExp(r'^https?://', caseSensitive: false), '')
+        .replaceAll(RegExp(r'/.*$'), '');
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => RouterWebViewScreen(initialUrl: 'https://$cleanHost'),
+      ),
+    );
+  }
+
   void _showAddProfileDialog() {
     final ctrl = context.read<AppController>();
     final ar = ctrl.isArabic;
     final nameC = TextEditingController();
-    final hostC = TextEditingController(text: '192.168.1.1');
-    final userC = TextEditingController(text: 'admin');
+    final hostC = TextEditingController(text: '192.168.0.1');
+    final userC = TextEditingController(text: 'Vodafone');
 
     showDialog<void>(
       context: context,
@@ -153,8 +179,9 @@ class _LoginScreenState extends State<LoginScreen> {
               final p = RouterProfile(
                 id: id,
                 name: nameC.text.trim().isEmpty ? 'Vodafone D2' : nameC.text.trim(),
-                host: hostC.text.trim().isEmpty ? '192.168.1.1' : hostC.text.trim(),
-                username: userC.text.trim().isEmpty ? 'admin' : userC.text.trim(),
+                host: hostC.text.trim().isEmpty ? '192.168.0.1' : hostC.text.trim(),
+                username: userC.text.trim().isEmpty ? 'Vodafone' : userC.text.trim(),
+                useHttps: true,
               );
               await ctrl.upsertProfile(p);
               if (ctx.mounted) Navigator.pop(ctx);
@@ -452,9 +479,96 @@ class _LoginScreenState extends State<LoginScreen> {
                               ),
                             ),
                         ],
+                        if (ctrl.lastError != null) ...[
+                          const SizedBox(height: 12),
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: (ctrl.sessionConflict
+                                      ? AppTheme.warningAmber
+                                      : AppTheme.dangerRed)
+                                  .withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: (ctrl.sessionConflict
+                                        ? AppTheme.warningAmber
+                                        : AppTheme.dangerRed)
+                                    .withValues(alpha: 0.45),
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Icon(
+                                      ctrl.sessionConflict
+                                          ? Icons.person_off_rounded
+                                          : Icons.error_outline_rounded,
+                                      size: 20,
+                                      color: ctrl.sessionConflict
+                                          ? AppTheme.warningAmber
+                                          : AppTheme.dangerRed,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        ctrl.lastError!,
+                                        style: const TextStyle(
+                                          fontSize: 12.5,
+                                          height: 1.4,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                if (ctrl.sessionConflict) ...[
+                                  const SizedBox(height: 10),
+                                  FilledButton.tonalIcon(
+                                    onPressed: ctrl.loading
+                                        ? null
+                                        : () => _handleLogin(forceLogin: true),
+                                    icon: const Icon(Icons.bolt_rounded, size: 18),
+                                    label: Text(
+                                      ar
+                                          ? 'إنهاء الجلسة النشطة وتسجيل الدخول (Force Login)'
+                                          : 'End Active Session & Force Login',
+                                      style: const TextStyle(fontSize: 12.5),
+                                    ),
+                                  ),
+                                ],
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    ActionChip(
+                                      avatar: const Icon(Icons.radar_rounded, size: 16),
+                                      label: Text(
+                                        ar ? 'فحص مسارات الراوتر' : 'API Probe',
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                      onPressed: _openInspector,
+                                    ),
+                                    ActionChip(
+                                      avatar: const Icon(Icons.open_in_browser_rounded, size: 16),
+                                      label: Text(
+                                        ar ? 'فتح الصفحة والتقاط API' : 'Open & Capture API',
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                      onPressed: _openWebView,
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 16),
                         FilledButton.icon(
-                          onPressed: ctrl.loading ? null : _handleLogin,
+                          onPressed: ctrl.loading ? null : () => _handleLogin(),
                           icon: ctrl.loading
                               ? const SizedBox(
                                   width: 18,
@@ -492,20 +606,31 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
                   ),
                   const SizedBox(height: 8),
-                  TextButton.icon(
-                    onPressed: () {
-                      final ip = _hostCtrl.text.trim().isEmpty
-                          ? '192.168.1.1'
-                          : _hostCtrl.text.trim();
-                      final url = '${_useHttps ? 'https' : 'http'}://$ip';
-                      Navigator.of(context).push(
-                        MaterialPageRoute<void>(
-                          builder: (_) => RouterWebViewScreen(initialUrl: url),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextButton.icon(
+                          onPressed: _openInspector,
+                          icon: const Icon(Icons.radar_rounded, size: 18),
+                          label: Text(
+                            ar ? 'فحص مسارات الراوتر (API)' : 'API Probe',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12.5),
+                          ),
                         ),
-                      );
-                    },
-                    icon: const Icon(Icons.open_in_browser_rounded, size: 18),
-                    label: Text(s.openWebFallback),
+                      ),
+                      Expanded(
+                        child: TextButton.icon(
+                          onPressed: _openWebView,
+                          icon: const Icon(Icons.open_in_browser_rounded, size: 18),
+                          label: Text(
+                            ar ? 'فتح الصفحة والتقاط API' : 'Router Page + Sniffer',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12.5),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
