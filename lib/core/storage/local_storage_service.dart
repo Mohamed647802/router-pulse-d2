@@ -117,8 +117,8 @@ class LocalStorageService {
   List<RouterProfile> loadProfiles() {
     final raw = _p.getString(_profilesKey);
     if (raw == null || raw.isEmpty) {
-      return const [
-        RouterProfile(
+      return [
+        const RouterProfile(
           id: 'vodafone_home',
           name: 'راوتر فودافون البيت (D2-220G1)',
           host: '192.168.0.1',
@@ -134,8 +134,8 @@ class LocalStorageService {
           .map((e) => RouterProfile.fromJson(e as Map<String, dynamic>))
           .toList();
     } catch (_) {
-      return const [
-        RouterProfile(
+      return [
+        const RouterProfile(
           id: 'vodafone_home',
           name: 'راوتر فودافون البيت (D2-220G1)',
           host: '192.168.0.1',

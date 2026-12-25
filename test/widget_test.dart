@@ -3,7 +3,9 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:router_pulse/app.dart';
@@ -17,6 +19,7 @@ import 'package:router_pulse/models/wifi_config.dart';
 import 'package:router_pulse/providers/app_controller.dart';
 import 'package:router_pulse/services/network_discovery_service.dart';
 import 'package:router_pulse/services/security_audit_service.dart';
+import 'package:router_pulse/ui/screens/wifi_screen.dart';
 
 class _TestNetworkDiscovery extends NetworkDiscoveryService {
   @override
@@ -544,5 +547,154 @@ void main() {
 
     await tester.runAsync(() => controller.disconnect());
     await tester.pump();
+  });
+
+  group('v1.3.0 root-cause regression tests', () {
+    test('fresh-install loadProfiles is mutable and adoptWebViewSession succeeds', () async {
+      SharedPreferences.setMockInitialValues({});
+      final controller = AppController(
+        storage: _TestStorage(),
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+
+      final res = await controller.adoptWebViewSession(
+        host: '192.168.0.1',
+        useHttps: true,
+        authToken: 'tok123',
+      );
+      expect(res.success, isTrue);
+      expect(controller.isLoggedIn, isTrue);
+      expect(controller.activeProfile.host, '192.168.0.1');
+      expect(controller.activeProfile.useHttps, isTrue);
+
+      // Verify profile persisted cleanly
+      final reloaded = controller.storage.loadProfiles();
+      expect(reloaded.isNotEmpty, isTrue);
+      expect(reloaded.first.host, '192.168.0.1');
+
+      await controller.disconnect();
+    });
+
+    test('fresh-install connect handles unreachable host without UnsupportedError', () async {
+      SharedPreferences.setMockInitialValues({});
+      final controller = AppController(
+        storage: _TestStorage(),
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+
+      final res = await controller.connect(
+        profile: controller.activeProfile.copyWith(host: '127.0.0.1'),
+        username: 'Vodafone',
+        password: 'wrong',
+        rememberCredentials: false,
+      );
+      expect(res.success, isFalse);
+      expect(controller.loading, isFalse);
+      expect(controller.lastError, isNotNull);
+      expect(controller.lastError, isNot(contains('Unsupported')));
+      await controller.disconnect();
+    });
+
+    testWidgets('adoptWebViewSession pops pushed route and renders HomeShell', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final controller = AppController(
+        storage: _TestStorage(),
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+
+      await tester.pumpWidget(RouterPulseApp(controller: controller));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('RouterPulse D2'), findsOneWidget);
+
+      // Push a simulated WebView route on top of LoginScreen
+      final navState = tester.state<NavigatorState>(find.byType(Navigator));
+      navState.push(
+        MaterialPageRoute<void>(
+          builder: (ctx) => Scaffold(
+            body: Center(
+              child: FilledButton(
+                onPressed: () async {
+                  final res = await controller.adoptWebViewSession(
+                    host: '192.168.0.1',
+                    useHttps: true,
+                    authToken: 'live-session-tok',
+                  );
+                  if (res.success && ctx.mounted) {
+                    Navigator.of(ctx).popUntil((r) => r.isFirst);
+                  }
+                },
+                child: const Text('Adopt Session'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Adopt Session'), findsOneWidget);
+
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Adopt Session'));
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(NavigationBar), findsOneWidget);
+
+      await tester.runAsync(() => controller.disconnect());
+      await tester.pump();
+    });
+
+    testWidgets('WifiScreen renders non-standard router securityMode and channels without asserting', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final controller = AppController(
+        storage: _TestStorage(),
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+      await tester.runAsync(() async {
+        await controller.launchDemoMode();
+        await controller.updateWifi(
+          const WifiConfig(
+            ssid24: 'Vodafone_D2',
+            password24: 'StrongPass123!',
+            securityMode: 'WPA-PSK/WPA2-PSK',
+            channel24: '7',
+            channel5: '153',
+            dualBandSupported: true,
+          ),
+        );
+      });
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<AppController>.value(
+          value: controller,
+          child: const MaterialApp(
+            locale: Locale('ar'),
+            supportedLocales: [Locale('ar'), Locale('en')],
+            localizationsDelegates: [
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            home: Scaffold(body: WifiScreen()),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.text('WPA-PSK/WPA2-PSK'), findsOneWidget);
+      expect(find.text('7'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('153'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text('153'), findsOneWidget);
+
+      await tester.runAsync(() => controller.disconnect());
+      await tester.pump();
+    });
   });
 }

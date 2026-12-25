@@ -42,14 +42,22 @@ class _WifiScreenState extends State<WifiScreen> {
   // Wi-Fi Room Signal Meter
   int _roomSignalDbm = -52;
 
+  static String _normalizeChannel(String raw) {
+    final c = raw.trim();
+    if (c.isEmpty || c == '0' || c.toLowerCase() == 'auto') return 'Auto';
+    return c;
+  }
+
   void _hydrate(WifiConfig cfg) {
     if (_hydrated) return;
     _ssid24Ctrl.text = cfg.ssid24;
     _pass24Ctrl.text = cfg.password24;
     _hidden24 = cfg.hidden24;
     _enabled24 = cfg.enabled24;
-    _channel24 = cfg.channel24;
-    _securityMode = cfg.securityMode;
+    _channel24 = _normalizeChannel(cfg.channel24);
+    _securityMode = cfg.securityMode.trim().isEmpty
+        ? 'WPA2-PSK'
+        : cfg.securityMode.trim();
     _maxClients = cfg.maxClients;
     _wpsEnabled = cfg.wpsEnabled;
 
@@ -57,7 +65,7 @@ class _WifiScreenState extends State<WifiScreen> {
     _pass5Ctrl.text = cfg.password5;
     _enabled5 = cfg.enabled5;
     _hidden5 = cfg.hidden5;
-    _channel5 = cfg.channel5;
+    _channel5 = _normalizeChannel(cfg.channel5);
 
     _guestEnabled = cfg.guestEnabled;
     _guestSsidCtrl.text = cfg.guestSsid;
@@ -281,22 +289,43 @@ class _WifiScreenState extends State<WifiScreen> {
                 children: [
                   Expanded(
                     child: DropdownButtonFormField<String>(
+                      key: ValueKey('sec_$_hydrated'),
                       initialValue: _securityMode,
                       decoration: InputDecoration(labelText: s.securityMode),
-                      items: const [
-                        DropdownMenuItem(value: 'WPA2-PSK', child: Text('WPA2-PSK')),
-                        DropdownMenuItem(value: 'WPA2/WPA3', child: Text('WPA2 / WPA3')),
-                        DropdownMenuItem(value: 'WPA3-SAE', child: Text('WPA3-SAE')),
-                      ],
+                      items: <String>{
+                        'WPA2-PSK',
+                        'WPA2/WPA3',
+                        'WPA3-SAE',
+                        _securityMode,
+                      }
+                          .map(
+                            (m) => DropdownMenuItem(
+                              value: m,
+                              child: Text(
+                                m == 'WPA2/WPA3' ? 'WPA2 / WPA3' : m,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          )
+                          .toList(),
                       onChanged: (v) => setState(() => _securityMode = v ?? 'WPA2-PSK'),
                     ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: DropdownButtonFormField<String>(
+                      key: ValueKey('ch24_$_hydrated'),
                       initialValue: _channel24,
                       decoration: InputDecoration(labelText: s.wifiChannel),
-                      items: ['Auto', '1', '6', '11', '3', '9']
+                      items: <String>{
+                        'Auto',
+                        '1',
+                        '6',
+                        '11',
+                        '3',
+                        '9',
+                        _channel24,
+                      }
                           .map((c) => DropdownMenuItem(value: c, child: Text(c)))
                           .toList(),
                       onChanged: (v) => setState(() => _channel24 = v ?? 'Auto'),
@@ -380,9 +409,18 @@ class _WifiScreenState extends State<WifiScreen> {
                       SizedBox(
                         width: 120,
                         child: DropdownButtonFormField<String>(
+                          key: ValueKey('ch5_$_hydrated'),
                           initialValue: _channel5,
                           decoration: InputDecoration(labelText: ar ? 'القناة' : 'Ch'),
-                          items: ['Auto', '36', '40', '44', '48', '149']
+                          items: <String>{
+                            'Auto',
+                            '36',
+                            '40',
+                            '44',
+                            '48',
+                            '149',
+                            _channel5,
+                          }
                               .map((c) => DropdownMenuItem(value: c, child: Text(c)))
                               .toList(),
                           onChanged: (v) => setState(() => _channel5 = v ?? 'Auto'),

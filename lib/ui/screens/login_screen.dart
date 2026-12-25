@@ -95,23 +95,37 @@ class _LoginScreenState extends State<LoginScreen> {
       enableTelnet: _enableTelnet,
     );
 
-    final res = await ctrl.connect(
-      profile: profile,
-      username: user,
-      password: _passCtrl.text,
-      telnetPassword: _enableTelnet ? _telnetPassCtrl.text : null,
-      rememberCredentials: _remember,
-      forceLogin: forceLogin,
-    );
+    try {
+      final res = await ctrl.connect(
+        profile: profile,
+        username: user,
+        password: _passCtrl.text,
+        telnetPassword: _enableTelnet ? _telnetPassCtrl.text : null,
+        rememberCredentials: _remember,
+        forceLogin: forceLogin,
+      );
 
-    if (!mounted) return;
-    if (!res.success) {
+      if (!mounted) return;
+      if (!res.success) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: res.sessionConflict
+                ? AppTheme.warningAmber
+                : AppTheme.dangerRed,
+            content: Text(ctrl.isArabic ? res.messageAr : res.messageEn),
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          backgroundColor: res.sessionConflict
-              ? AppTheme.warningAmber
-              : AppTheme.dangerRed,
-          content: Text(ctrl.isArabic ? res.messageAr : res.messageEn),
+          backgroundColor: AppTheme.dangerRed,
+          content: Text(
+            ctrl.isArabic
+                ? 'حدث خطأ أثناء تسجيل الدخول: $e'
+                : 'Sign-in error: $e',
+          ),
         ),
       );
     }

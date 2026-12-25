@@ -532,7 +532,11 @@ class ToolsScreen extends StatelessWidget {
   void _showStaticDhcpSheet(BuildContext context, AppController ctrl) {
     final ar = ctrl.isArabic;
     final macC = TextEditingController();
-    final ipC = TextEditingController(text: '192.168.1.');
+    final parts = ctrl.activeProfile.host.trim().split('.');
+    final ipPrefix = parts.length == 4
+        ? '${parts[0]}.${parts[1]}.${parts[2]}.'
+        : '192.168.0.';
+    final ipC = TextEditingController(text: ipPrefix);
     final labelC = TextEditingController();
 
     showModalBottomSheet<void>(

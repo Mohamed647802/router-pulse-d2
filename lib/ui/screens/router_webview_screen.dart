@@ -95,6 +95,27 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
     }
   }
 
+  function cleanToken(val) {
+    if (val === null || val === undefined) return '';
+    var s = String(val).trim();
+    if (!s || s === 'null' || s === 'undefined') return '';
+    var q = s.match(/^"(.+)"$/);
+    if (q) s = q[1].trim();
+    if (!s || s === 'null' || s === 'undefined') return '';
+    return s;
+  }
+
+  function extractTokenFromObject(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    var direct = obj.Authorization || obj.authorization || obj.token || obj.access_token || obj.authToken;
+    if (direct && typeof direct === 'string') return cleanToken(direct);
+    if (obj.data && typeof obj.data === 'object') {
+      var nested = extractTokenFromObject(obj.data);
+      if (nested) return nested;
+    }
+    return '';
+  }
+
   function emit(payload) {
     try {
       if (window.RouterApiSniffer && window.RouterApiSniffer.postMessage) {
@@ -105,12 +126,13 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
 
   function emitAuth(token) {
     try {
+      var cleaned = cleanToken(token);
       var ck = '';
       try { ck = document.cookie || ''; } catch (e) {}
-      if ((token && String(token).trim()) || (ck && ck.trim())) {
+      if (cleaned || (ck && ck.trim())) {
         emit({
           type: 'auth',
-          token: token ? String(token).trim() : '',
+          token: cleaned,
           cookie: ck
         });
       }
@@ -126,11 +148,22 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
       try {
         for (var i = 0; i < st.length; i++) {
           var k = st.key(i) || '';
-          if (/auth|token/i.test(k)) {
-            var v = st.getItem(k);
-            if (v && String(v).trim().length >= 8 && String(v).trim().length <= 512) {
-              return String(v).trim();
+          var raw = st.getItem(k);
+          if (!raw) continue;
+          if (/auth|token|session/i.test(k)) {
+            var v = cleanToken(raw);
+            if (v.length >= 8 && v.length <= 512 && v[0] !== '{') {
+              return v;
             }
+          }
+          if (/auth|token|session|user|vuex|store/i.test(k)) {
+            try {
+              var parsed = JSON.parse(raw);
+              var found = extractTokenFromObject(parsed);
+              if (found && found.length >= 8 && found.length <= 512) {
+                return found;
+              }
+            } catch (e) {}
           }
         }
       } catch (e) {}
@@ -138,9 +171,24 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
     return '';
   }
 
+  window.__rpFindStoredAuthJson = function() {
+    var ck = '';
+    try { ck = document.cookie || ''; } catch (e) {}
+    return JSON.stringify({
+      token: findStoredToken(),
+      cookie: ck
+    });
+  };
+
   window.__rpEmitStoredAuth = function() {
     emitAuth(findStoredToken());
   };
+
+  try {
+    window.addEventListener('hashchange', function() {
+      window.__rpEmitStoredAuth();
+    });
+  } catch (e) {}
 
   function readAuthHeader(headers) {
     if (!headers) return '';
@@ -165,6 +213,16 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
       }
     } catch (e) {}
     return '';
+  }
+
+  function tryEmitLoginResponseToken(url, text) {
+    try {
+      var u = String(url || '');
+      if (u.indexOf('/user/login') === -1 && u.indexOf('/user/forcelogin') === -1) return;
+      var parsed = JSON.parse(text);
+      var tok = extractTokenFromObject(parsed);
+      if (tok) emitAuth(tok);
+    } catch (e) {}
   }
 
   function summarizeResponse(text) {
@@ -210,6 +268,9 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
           }
           var clone = res.clone();
           clone.text().then(function(txt) {
+            if (res.status >= 200 && res.status < 300) {
+              tryEmitLoginResponseToken(url, txt);
+            }
             emit({
               method: String(method).toUpperCase(),
               url: String(url),
@@ -247,15 +308,19 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
     var reqBody = body ? redact(body) : '';
     xhr.addEventListener('loadend', function() {
       try {
-        if (xhr.status >= 200 && xhr.status < 300 && String(xhr.__rpUrl || '').indexOf('/web/v1/') !== -1 && String(xhr.__rpUrl || '').indexOf('/user/login') === -1) {
-          emitAuth(xhr.__rpAuth || findStoredToken());
+        var rtxt = xhr.responseText || '';
+        if (xhr.status >= 200 && xhr.status < 300) {
+          tryEmitLoginResponseToken(xhr.__rpUrl || '', rtxt);
+          if (String(xhr.__rpUrl || '').indexOf('/web/v1/') !== -1 && String(xhr.__rpUrl || '').indexOf('/user/login') === -1) {
+            emitAuth(xhr.__rpAuth || findStoredToken());
+          }
         }
         emit({
           method: xhr.__rpMethod || 'GET',
           url: xhr.__rpUrl || '',
           status: xhr.status || 0,
           request: reqBody,
-          response: summarizeResponse(xhr.responseText || '')
+          response: summarizeResponse(rtxt)
         });
       } catch (e) {}
     });
@@ -265,6 +330,16 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
   window.__rpEmitStoredAuth();
 })();
 ''';
+
+  void _syncSchemeFromUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    if (uri.scheme == 'https') {
+      _useHttps = true;
+    } else if (uri.scheme == 'http') {
+      _useHttps = false;
+    }
+  }
 
   @override
   void initState() {
@@ -294,12 +369,18 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
               if (mounted) {
                 setState(() {
                   _currentUrl = url;
+                  _syncSchemeFromUrl(url);
                   _loadError = null;
                 });
               }
             },
             onPageFinished: (url) {
-              if (mounted) setState(() => _currentUrl = url);
+              if (mounted) {
+                setState(() {
+                  _currentUrl = url;
+                  _syncSchemeFromUrl(url);
+                });
+              }
               _controller?.runJavaScript(_snifferScript());
             },
             onSslAuthError: (SslAuthError error) {
@@ -396,15 +477,69 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
   Future<void> _adoptSession(BuildContext context) async {
     if (_adoptingSession) return;
     setState(() => _adoptingSession = true);
+    final ar = context.read<AppController>().isArabic;
     try {
-      await context.read<AppController>().adoptWebViewSession(
+      // Last-chance synchronous storage check if token wasn't captured during navigation.
+      if ((_capturedAuthToken == null || _capturedAuthToken!.isEmpty) &&
+          _controller != null) {
+        try {
+          final rawResult = await _controller!
+              .runJavaScriptReturningResult(
+                'window.__rpFindStoredAuthJson ? window.__rpFindStoredAuthJson() : "{}"',
+              )
+              .timeout(const Duration(milliseconds: 1500));
+          var str = rawResult.toString().trim();
+          if (str.startsWith('"') && str.endsWith('"')) {
+            final unwrapped = jsonDecode(str);
+            if (unwrapped is String) str = unwrapped;
+          }
+          final parsed = jsonDecode(str);
+          if (parsed is Map) {
+            final tok = parsed['token']?.toString().trim() ?? '';
+            final ck = parsed['cookie']?.toString().trim() ?? '';
+            if (tok.isNotEmpty) _capturedAuthToken = tok;
+            if (ck.isNotEmpty && (_capturedCookie == null || _capturedCookie!.isEmpty)) {
+              _capturedCookie = ck;
+            }
+          }
+        } catch (_) {}
+      }
+
+      final uri = Uri.tryParse(_currentUrl);
+      final effectiveHttps = uri?.scheme == 'https'
+          ? true
+          : (uri?.scheme == 'http' ? false : _useHttps);
+
+      if (!context.mounted) return;
+      final res = await context.read<AppController>().adoptWebViewSession(
             host: _host,
-            useHttps: _useHttps,
+            useHttps: effectiveHttps,
             authToken: _capturedAuthToken,
             cookie: _capturedCookie,
           );
-      if (context.mounted) {
+      if (!context.mounted) return;
+      if (res.success) {
         Navigator.of(context).popUntil((r) => r.isFirst);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: AppTheme.dangerRed,
+            content: Text(ar ? res.messageAr : res.messageEn),
+          ),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: AppTheme.dangerRed,
+            content: Text(
+              ar
+                  ? 'تعذر الدخول المباشر للتطبيق: $e'
+                  : 'Failed to open native app: $e',
+            ),
+          ),
+        );
       }
     } finally {
       if (mounted) setState(() => _adoptingSession = false);

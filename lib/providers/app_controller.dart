@@ -139,7 +139,7 @@ class AppController extends ChangeNotifier {
     _isAppLocked = _appLockEnabled;
     _rememberCreds = storage.getRememberCredentials();
 
-    _profiles = storage.loadProfiles();
+    _profiles = List<RouterProfile>.from(storage.loadProfiles());
     final savedActiveId = storage.getActiveProfileId();
     _activeProfile = _profiles.firstWhere(
       (p) => p.id == savedActiveId,
@@ -147,13 +147,13 @@ class AppController extends ChangeNotifier {
     );
 
     _quotaConfig = storage.loadQuotaConfig();
-    _deviceMetadata = storage.loadDeviceMetadata();
-    _personGroups = storage.loadPersonGroups();
-    _deviceHistory = storage.loadDeviceHistory();
-    _knownMacs = storage.loadKnownMacs();
-    _parentalSchedules = storage.loadParentalSchedules();
+    _deviceMetadata = Map<String, DeviceMetadata>.from(storage.loadDeviceMetadata());
+    _personGroups = List<PersonGroup>.from(storage.loadPersonGroups());
+    _deviceHistory = List<DeviceHistoryEntry>.from(storage.loadDeviceHistory());
+    _knownMacs = Set<String>.from(storage.loadKnownMacs());
+    _parentalSchedules = List<ParentalSchedule>.from(storage.loadParentalSchedules());
     _autoReboot = storage.loadAutoReboot();
-    _endpointOverrides = storage.loadEndpointOverrides();
+    _endpointOverrides = Map<String, String>.from(storage.loadEndpointOverrides());
 
     await detectNetworkInfo();
     _initialized = true;
@@ -218,6 +218,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> upsertProfile(RouterProfile profile) async {
+    _profiles = List<RouterProfile>.from(_profiles);
     final idx = _profiles.indexWhere((p) => p.id == profile.id);
     if (idx >= 0) {
       _profiles[idx] = profile;
@@ -232,7 +233,8 @@ class AppController extends ChangeNotifier {
 
   Future<void> deleteProfile(String id) async {
     if (_profiles.length <= 1) return;
-    _profiles.removeWhere((p) => p.id == id);
+    _profiles = List<RouterProfile>.from(_profiles)
+      ..removeWhere((p) => p.id == id);
     await storage.deleteRouterPassword(id);
     await storage.saveProfiles(_profiles);
     if (_activeProfile.id == id) {
@@ -305,6 +307,11 @@ class AppController extends ChangeNotifier {
         _lastError = msg;
       }
       return res;
+    } catch (e) {
+      final errAr = 'حدث خطأ أثناء تسجيل الدخول: $e';
+      final errEn = 'Sign-in error: $e';
+      _lastError = isArabic ? errAr : errEn;
+      return DriverActionResult.fail(errAr, errEn);
     } finally {
       _loading = false;
       notifyListeners();
@@ -345,43 +352,55 @@ class AppController extends ChangeNotifier {
     _quotaConfig = _quotaConfig.copyWith(dailyUsageGb: map);
   }
 
-  Future<void> adoptWebViewSession({
+  Future<DriverActionResult> adoptWebViewSession({
     required String host,
     required bool useHttps,
     String? authToken,
     String? cookie,
   }) async {
-    final cleanHost = host
-        .trim()
-        .replaceFirst(RegExp(r'^https?://', caseSensitive: false), '')
-        .replaceAll(RegExp(r'/.*$'), '');
-    final resolvedHost = cleanHost.isEmpty ? '192.168.0.1' : cleanHost;
-    final updatedProfile = _activeProfile.copyWith(
-      host: resolvedHost,
-      useHttps: useHttps,
-      driverType: RouterDriverType.greenpacketD2,
-    );
-    await upsertProfile(updatedProfile);
-
-    final drv = RouterDriverRegistry.create(
-      profile: updatedProfile,
-      endpointOverrides: _endpointOverrides,
-    );
-    if (drv is GreenpacketD2Driver) {
-      drv.adoptAuthenticatedSession(
-        baseUrl: '${useHttps ? 'https' : 'http'}://$resolvedHost',
-        authToken: authToken,
-        cookie: cookie,
+    try {
+      final cleanHost = host
+          .trim()
+          .replaceFirst(RegExp(r'^https?://', caseSensitive: false), '')
+          .replaceAll(RegExp(r'/.*$'), '');
+      final resolvedHost = cleanHost.isEmpty ? '192.168.0.1' : cleanHost;
+      final updatedProfile = _activeProfile.copyWith(
+        host: resolvedHost,
+        useHttps: useHttps,
+        driverType: RouterDriverType.greenpacketD2,
       );
-    }
+      await upsertProfile(updatedProfile);
 
-    _driver = drv;
-    _sessionConflict = false;
-    _lastError = null;
-    _loading = false;
-    notifyListeners();
-    _startBackgroundPolling();
-    unawaited(refreshAll());
+      final drv = RouterDriverRegistry.create(
+        profile: updatedProfile,
+        endpointOverrides: _endpointOverrides,
+      );
+      if (drv is GreenpacketD2Driver) {
+        drv.adoptAuthenticatedSession(
+          baseUrl: '${useHttps ? 'https' : 'http'}://$resolvedHost',
+          authToken: authToken,
+          cookie: cookie,
+        );
+      }
+
+      _driver = drv;
+      _sessionConflict = false;
+      _lastError = null;
+      _loading = false;
+      notifyListeners();
+      _startBackgroundPolling();
+      unawaited(refreshAll());
+      return DriverActionResult.ok(
+        'تم الدخول المباشر باستخدام جلسة الراوتر',
+        'Signed in directly using the active router session',
+      );
+    } catch (e) {
+      final errAr = 'تعذر اعتماد جلسة الراوتر: $e';
+      final errEn = 'Failed to adopt router session: $e';
+      _lastError = isArabic ? errAr : errEn;
+      notifyListeners();
+      return DriverActionResult.fail(errAr, errEn);
+    }
   }
 
   Future<void> disconnect() async {
@@ -433,13 +452,40 @@ class AppController extends ChangeNotifier {
           drv.fetchLteSignal(),
         ]);
         if (_driver != drv) return;
-        _status = pair1[0] as RouterStatus;
+        final st = pair1[0] as RouterStatus;
+        _status = st;
         _lteSignal = pair1[1] as LteSignalInfo;
-        _recordTrafficPoint(_status!);
-        _updateTodayDailyUsage(_status!);
+        _recordTrafficPoint(st);
+        _updateTodayDailyUsage(st);
+
+        final hasRealData = drv.isDemo ||
+            st.wanIp != '—' ||
+            st.imei != '—' ||
+            st.totalWanBytes > 0;
+        if (hasRealData) {
+          _lastError = null;
+        } else {
+          final authFailed = drv.inspectorLogs.take(15).any((entry) {
+            final sc = entry.statusCode;
+            if (sc == 401 || sc == 403) return true;
+            final s = entry.snippet;
+            return s.contains('"code":401') ||
+                s.contains('"code": 401') ||
+                s.contains('"code":403') ||
+                s.contains('"code": 403') ||
+                s.contains('"code":1001') ||
+                s.contains('"code": 1001');
+          });
+          if (authFailed) {
+            _lastError = isArabic
+                ? 'انتهت صلاحية جلسة الراوتر أو لم يُلتقط رمز الدخول. أعد تسجيل الدخول أو افتح صفحة الراوتر المدمجة.'
+                : 'Router session expired or auth token missing. Please reconnect or reopen the Router Page.';
+          }
+        }
         notifyListeners();
       } catch (e) {
         _lastError = e.toString();
+        notifyListeners();
       }
 
       try {

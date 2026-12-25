@@ -31,7 +31,14 @@ class _LteSignalScreenState extends State<LteSignalScreen> {
     final sig = ctrl.lteSignal;
     final apnC = TextEditingController(text: sig?.apnName ?? 'internet.vodafone.net');
     final userC = TextEditingController(text: sig?.apnUsername ?? 'internet');
-    String proto = sig?.apnProtocol ?? 'IPv4v6';
+    final rawProto = (sig?.apnProtocol ?? 'IPv4v6').trim();
+    String proto = switch (rawProto.toLowerCase()) {
+      'ipv4' => 'IPv4',
+      'ipv6' => 'IPv6',
+      'ipv4v6' || 'ipv4/ipv6' => 'IPv4v6',
+      _ => rawProto.isEmpty ? 'IPv4v6' : rawProto,
+    };
+    final protoItems = <String>{'IPv4', 'IPv6', 'IPv4v6', proto}.toList();
 
     showDialog<void>(
       context: context,
@@ -54,11 +61,14 @@ class _LteSignalScreenState extends State<LteSignalScreen> {
               DropdownButtonFormField<String>(
                 initialValue: proto,
                 decoration: InputDecoration(labelText: ar ? 'البروتوكول' : 'Protocol'),
-                items: const [
-                  DropdownMenuItem(value: 'IPv4', child: Text('IPv4')),
-                  DropdownMenuItem(value: 'IPv6', child: Text('IPv6')),
-                  DropdownMenuItem(value: 'IPv4v6', child: Text('IPv4 / IPv6')),
-                ],
+                items: protoItems
+                    .map(
+                      (v) => DropdownMenuItem(
+                        value: v,
+                        child: Text(v == 'IPv4v6' ? 'IPv4 / IPv6' : v),
+                      ),
+                    )
+                    .toList(),
                 onChanged: (v) => setS(() => proto = v ?? 'IPv4v6'),
               ),
             ],

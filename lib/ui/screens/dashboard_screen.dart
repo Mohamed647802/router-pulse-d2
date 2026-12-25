@@ -9,6 +9,7 @@ import '../../core/utils/formatters.dart';
 import '../../providers/app_controller.dart';
 import '../widgets/common_widgets.dart';
 import 'quota_manager_screen.dart';
+import 'router_webview_screen.dart';
 import 'sms_inbox_screen.dart';
 import 'speed_test_screen.dart';
 
@@ -52,6 +53,94 @@ class DashboardScreen extends StatelessWidget {
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
         children: [
+          if (st == null && !ctrl.isDemoMode)
+            Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: AppTheme.infoBlue.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: AppTheme.infoBlue.withValues(alpha: 0.4),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    ar
+                        ? 'جاري تحميل بيانات راوتر Vodafone D2-220G1...'
+                        : 'Loading Vodafone D2-220G1 data...',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const LinearProgressIndicator(minHeight: 3),
+                ],
+              ),
+            ),
+          if (ctrl.lastError != null && !ctrl.isDemoMode)
+            Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: AppTheme.warningAmber.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: AppTheme.warningAmber.withValues(alpha: 0.45),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(
+                        Icons.warning_amber_rounded,
+                        color: AppTheme.warningAmber,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          ctrl.lastError!,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      FilledButton.tonalIcon(
+                        onPressed: ctrl.refreshAll,
+                        icon: const Icon(Icons.refresh_rounded, size: 16),
+                        label: Text(ar ? 'إعادة المحاولة' : 'Retry'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => RouterWebViewScreen(
+                              initialUrl: ctrl.activeProfile.baseUrl,
+                            ),
+                          ),
+                        ),
+                        icon: const Icon(Icons.open_in_browser_rounded, size: 16),
+                        label: Text(ar ? 'صفحة الراوتر' : 'Router Page'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
           if (ctrl.isDemoMode)
             Container(
               margin: const EdgeInsets.only(bottom: 12),

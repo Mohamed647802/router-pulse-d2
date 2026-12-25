@@ -112,7 +112,10 @@ class _DevicesScreenState extends State<DevicesScreen>
       text: meta?.quotaLimitGb?.toStringAsFixed(0) ?? '',
     );
     String selectedIcon = device.effectiveIcon;
-    String? selectedGroup = device.personGroupId;
+    String? selectedGroup =
+        ctrl.personGroups.any((g) => g.id == device.personGroupId)
+            ? device.personGroupId
+            : null;
     double speedSlider = device.downloadLimitMbps ?? 0; // 0 = unlimited
 
     showModalBottomSheet<void>(

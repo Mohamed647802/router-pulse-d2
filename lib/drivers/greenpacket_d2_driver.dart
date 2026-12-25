@@ -305,9 +305,8 @@ class GreenpacketD2Driver implements RouterDriver {
     }
   }
 
-  Map<String, dynamic> _authHeaders({String? contentType}) => {
+  Map<String, dynamic> _authHeaders() => {
         'Accept': 'application/json, text/plain, */*',
-        'Content-Type': ?contentType,
         'Authorization': ?_authToken,
         'Cookie': ?_sessionCookie,
         'X-CSRF-Token': ?_csrfToken,
@@ -416,9 +415,10 @@ class GreenpacketD2Driver implements RouterDriver {
         queryParameters: queryParameters,
         options: Options(
           method: method,
+          contentType: contentType,
           followRedirects: followRedirects,
           receiveTimeout: receiveTimeout,
-          headers: _authHeaders(contentType: contentType),
+          headers: _authHeaders(),
         ),
       );
       sw.stop();
@@ -590,7 +590,7 @@ class GreenpacketD2Driver implements RouterDriver {
   bool _isConflictResponse(int? code, String msg) {
     if (code == 409 || code == 1002 || code == 1003) return true;
     return RegExp(
-      r'already|another|session|occupied|online',
+      r'already|another|session|occupied|online|logged\s*in|max.*user|user.*exist|busy|kick',
       caseSensitive: false,
     ).hasMatch(msg);
   }
