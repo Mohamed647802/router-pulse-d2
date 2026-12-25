@@ -98,6 +98,9 @@ class AppController extends ChangeNotifier {
   List<PortForwardRule> get portRules => List.unmodifiable(_portRules);
   bool? _routerLedEnabled;
   bool? get routerLedEnabled => _routerLedEnabled;
+  bool? _routerTelnetEnabled;
+  bool? get routerTelnetEnabled => _routerTelnetEnabled;
+  bool get isTelnetBridgeActive => _driver?.isTelnetBridgeActive ?? false;
 
   final List<TrafficPoint> _trafficHistory = [];
   List<TrafficPoint> get trafficHistory => List.unmodifiable(_trafficHistory);
@@ -413,6 +416,7 @@ class AppController extends ChangeNotifier {
     _devices = [];
     _smsInbox = [];
     _routerLedEnabled = null;
+    _routerTelnetEnabled = null;
     _trafficHistory.clear();
     _newlyDetectedDevices = [];
     _sessionConflict = false;
@@ -524,6 +528,13 @@ class AppController extends ChangeNotifier {
         final led = await drv.fetchRouterLedEnabled();
         if (_driver != drv) return;
         _routerLedEnabled = led;
+        notifyListeners();
+      } catch (_) {}
+
+      try {
+        final telnetOn = await drv.fetchRouterTelnetEnabled();
+        if (_driver != drv) return;
+        _routerTelnetEnabled = telnetOn;
         notifyListeners();
       } catch (_) {}
     } catch (e) {
@@ -885,6 +896,45 @@ class AppController extends ChangeNotifier {
       await refreshLiveMetrics();
       notifyListeners();
     }
+    return res;
+  }
+
+  Future<DriverActionResult> toggleRouterTelnet(bool enabled) async {
+    if (_driver == null) {
+      return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
+    }
+    final res = await _driver!.setRouterTelnetEnabled(enabled);
+    if (res.success) {
+      _routerTelnetEnabled = enabled;
+      await upsertProfile(_driver!.profile);
+    }
+    notifyListeners();
+    return res;
+  }
+
+  Future<DriverActionResult> configureAndTestTelnetBridge({
+    required bool enabled,
+    required int port,
+    required String username,
+    String? password,
+  }) async {
+    if (_driver == null) {
+      return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
+    }
+    if (password != null &&
+        password.isNotEmpty &&
+        _rememberCreds &&
+        !_driver!.isDemo) {
+      unawaited(storage.saveTelnetPassword(_activeProfile.id, password));
+    }
+    final res = await _driver!.activateTelnetBridge(
+      enabled: enabled,
+      port: port,
+      username: username,
+      password: password,
+    );
+    await upsertProfile(_driver!.profile);
+    notifyListeners();
     return res;
   }
 

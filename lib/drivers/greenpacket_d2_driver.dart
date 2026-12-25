@@ -21,8 +21,10 @@ enum _GpProtocol { webV1, ubus, luci, legacyCgi }
 /// Real multi-protocol HTTP/HTTPS + Optional Telnet Driver for Vodafone Greenpacket D2-220G1.
 /// Wired to the exact live `/web/v1/...` schemas captured from `https://192.168.0.1`.
 class GreenpacketD2Driver implements RouterDriver {
+  RouterProfile _profile;
+
   @override
-  final RouterProfile profile;
+  RouterProfile get profile => _profile;
 
   final GreenpacketD2Endpoints endpoints;
   final Map<String, String> _endpointOverrides;
@@ -64,10 +66,11 @@ class GreenpacketD2Driver implements RouterDriver {
   final List<EndpointLogEntry> _logs = [];
 
   GreenpacketD2Driver({
-    required this.profile,
+    required RouterProfile profile,
     Map<String, String>? endpointOverrides,
     Dio? dio,
-  })  : _endpointOverrides = endpointOverrides ?? const {},
+  })  : _profile = profile,
+        _endpointOverrides = endpointOverrides ?? const {},
         _customDioProvided = dio != null,
         endpoints = GreenpacketD2Endpoints(overrides: endpointOverrides) {
     final cleanHost = _extractCleanHost(profile.host);
@@ -2326,6 +2329,140 @@ class GreenpacketD2Driver implements RouterDriver {
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
+  }
+
+  @override
+  bool get isTelnetBridgeActive => _profile.enableTelnet && _telnetAvailable;
+
+  @override
+  Future<bool?> fetchRouterTelnetEnabled() async {
+    final m = await _softGetMap(endpoints['device_mgmt']);
+    if (!m.containsKey('TelnetServiceEnable')) return null;
+    return _boolVal(m, ['TelnetServiceEnable']);
+  }
+
+  @override
+  Future<DriverActionResult> setRouterTelnetEnabled(bool enabled) async {
+    try {
+      final current = await _softGetMap(endpoints['device_mgmt']);
+      final payload = current.isEmpty
+          ? <String, dynamic>{'TelnetServiceEnable': enabled ? 'Enable' : 'Disable'}
+          : <String, dynamic>{
+              ...current,
+              // Strictly LAN-only: never alter any *FromWANEnable key to enabled
+              'TelnetServiceEnable': _encodeBoolLike(
+                current['TelnetServiceEnable'] ?? 'Disable',
+                enabled,
+              ),
+            };
+      final res = await _request(
+        'POST',
+        endpoints['device_mgmt'],
+        data: payload,
+        contentType: 'application/json',
+      );
+      if (!_isApiSuccess(res)) {
+        final err = _extractApiError(res);
+        return DriverActionResult.fail(
+          'رفض سوفتوير فودافون تعديل TelnetServiceEnable بحساب المستخدم الحالي ($err).',
+          'Vodafone firmware rejected modifying TelnetServiceEnable under the current account role ($err).',
+        );
+      }
+
+      if (!enabled) {
+        _telnetAvailable = false;
+        _profile = _profile.copyWith(enableTelnet: false);
+        await _detectRuntimeCapabilities();
+        return DriverActionResult.ok(
+          'تم إيقاف خدمة Telnet في الراوتر',
+          'Router Telnet service disabled',
+        );
+      }
+
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      _profile = _profile.copyWith(enableTelnet: true);
+      final host = _extractCleanHost(_profile.host);
+      var open = await TelnetRouterHelper.isPortReachable(host, _profile.telnetPort);
+      if (!open && _profile.telnetPort != 2323) {
+        final open2323 = await TelnetRouterHelper.isPortReachable(host, 2323);
+        if (open2323) {
+          _profile = _profile.copyWith(telnetPort: 2323);
+          open = true;
+        }
+      }
+      await _detectRuntimeCapabilities();
+
+      if (open) {
+        return DriverActionResult.ok(
+          'قبل الراوتر تفعيل TelnetServiceEnable والمنفذ ${_profile.telnetPort} متاح الآن على الشبكة المحلية (LAN). افتح "إعداد وفحص اتصال جسر Telnet" لتأكيد بيانات الدخول.',
+          'Router accepted TelnetServiceEnable and port ${_profile.telnetPort} is reachable on LAN. Open "Configure & Test Telnet Bridge" to verify credentials.',
+        );
+      }
+      return DriverActionResult.ok(
+        'قبل الراوتر أمر TelnetServiceEnable، لكن المنفذ ${_profile.telnetPort} لم يستجب بعد على LAN. انتظر ثوانٍ أو جرّب فحص المنفذ من زر الإعداد أدناه.',
+        'Router accepted TelnetServiceEnable, but port ${_profile.telnetPort} is not reachable on LAN yet. Wait a moment or test from the configure sheet below.',
+      );
+    } catch (e) {
+      return DriverActionResult.fail('خطأ أثناء تعديل Telnet: $e', 'Error updating Telnet: $e');
+    }
+  }
+
+  @override
+  Future<DriverActionResult> activateTelnetBridge({
+    required bool enabled,
+    int port = 23,
+    String username = 'root',
+    String? password,
+  }) async {
+    final cleanUser = username.trim().isEmpty ? 'root' : username.trim();
+    _profile = _profile.copyWith(
+      enableTelnet: enabled,
+      telnetPort: port,
+      telnetUsername: cleanUser,
+    );
+    if (password != null && password.isNotEmpty) {
+      _telnetPassword = password;
+    }
+
+    if (!enabled) {
+      _telnetAvailable = false;
+      await _detectRuntimeCapabilities();
+      return DriverActionResult.ok(
+        'تم إيقاف جسر Telnet في التطبيق',
+        'Telnet bridge disabled in app',
+      );
+    }
+
+    final host = _extractCleanHost(_profile.host);
+    final reachable = await TelnetRouterHelper.isPortReachable(host, port);
+    if (!reachable) {
+      _telnetAvailable = false;
+      await _detectRuntimeCapabilities();
+      return DriverActionResult.fail(
+        'منفذ Telnet ($port) مغلق حالياً على الراوتر. شغّل مفتاح "خدمة Telnet المخفية في الراوتر" أعلاه أولاً.',
+        'Telnet port ($port) is currently closed on the router. Turn on "Hidden Router Telnet Service" above first.',
+      );
+    }
+
+    final cmdRes = await TelnetRouterHelper.executeCommand(
+      host: host,
+      port: port,
+      username: _profile.telnetUsername,
+      password: _telnetPassword ?? _lastPassword ?? '',
+      command: 'echo RP_OK',
+    );
+    await _detectRuntimeCapabilities();
+
+    if (cmdRes.success) {
+      return DriverActionResult.ok(
+        'تم اتصال جسر Telnet بنجاح ($host:$port)! تثبيت الترددات وتحديد السرعة مفعّلان الآن.',
+        'Telnet bridge connected ($host:$port)! Band Lock & QoS speed limit are now active.',
+      );
+    }
+    return DriverActionResult.fail(
+      'المنفذ $port مفتوح على الراوتر، لكن اسم المستخدم (${_profile.telnetUsername}) أو كلمة مرور Telnet غير صحيحة. جرّب root أو Vodafone أو admin.',
+      'Port $port is open on router, but Telnet username (${_profile.telnetUsername}) or password was rejected. Try root, Vodafone, or admin.',
+    );
   }
 
   @override

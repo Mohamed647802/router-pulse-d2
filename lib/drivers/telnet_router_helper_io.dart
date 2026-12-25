@@ -50,7 +50,17 @@ Future<TelnetCommandResult> executeCommand({
     await sub.cancel();
     await socket.close();
     final out = buffer.toString();
-    final ok = out.contains('OK') || !out.toLowerCase().contains('login incorrect');
+    final lower = out.toLowerCase();
+    final failedAuth = lower.contains('login incorrect') ||
+        lower.contains('authentication failure') ||
+        lower.contains('access denied') ||
+        lower.contains('permission denied');
+    final ok = !failedAuth &&
+        (out.contains('OK') ||
+            out.contains('RP_OK') ||
+            out.contains('#') ||
+            out.contains(r'$') ||
+            out.contains('>'));
     return TelnetCommandResult(success: ok, output: out);
   } catch (e) {
     try {

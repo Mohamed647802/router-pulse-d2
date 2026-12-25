@@ -28,6 +28,11 @@ class DemoRouterDriver implements RouterDriver {
   String _secondaryDns = '1.0.0.1';
   bool _upnpEnabled = false;
   bool _ledEnabled = true;
+  bool _telnetEnabled = false;
+  bool _telnetBridgeActive = false;
+
+  @override
+  bool get isTelnetBridgeActive => _telnetBridgeActive;
 
   LteSignalInfo _signal = const LteSignalInfo(
     rsrp: -83,
@@ -606,6 +611,55 @@ class DemoRouterDriver implements RouterDriver {
     return DriverActionResult.ok(
       'تم حفظ جدولة إعادة التشغيل',
       'Scheduled reboot updated',
+    );
+  }
+
+  @override
+  Future<bool?> fetchRouterTelnetEnabled() async => _telnetEnabled;
+
+  @override
+  Future<DriverActionResult> setRouterTelnetEnabled(bool enabled) async {
+    _telnetEnabled = enabled;
+    _telnetBridgeActive = enabled;
+    _log(
+      'POST',
+      '/web/v1/setting/system/devicemanagement/config',
+      '{"TelnetServiceEnable":"${enabled ? 'Enable' : 'Disable'}"}',
+    );
+    return DriverActionResult.ok(
+      enabled
+          ? 'تم تفعيل خدمة Telnet المخفية في الراوتر (محاكاة LAN فقط)'
+          : 'تم إيقاف خدمة Telnet في الراوتر',
+      enabled
+          ? 'Hidden router Telnet service enabled (Demo LAN-only)'
+          : 'Router Telnet service disabled',
+    );
+  }
+
+  @override
+  Future<DriverActionResult> activateTelnetBridge({
+    required bool enabled,
+    int port = 23,
+    String username = 'root',
+    String? password,
+  }) async {
+    if (!enabled) {
+      _telnetBridgeActive = false;
+      return DriverActionResult.ok(
+        'تم إيقاف جسر Telnet في التطبيق',
+        'Telnet bridge disabled in app',
+      );
+    }
+    if (!_telnetEnabled) {
+      return DriverActionResult.fail(
+        'فعّل خدمة Telnet في الراوتر أولاً',
+        'Enable Router Telnet Service first',
+      );
+    }
+    _telnetBridgeActive = true;
+    return DriverActionResult.ok(
+      'تم اتصال جسر Telnet بنجاح (${profile.host}:$port)',
+      'Telnet bridge connected (${profile.host}:$port)',
     );
   }
 

@@ -697,4 +697,81 @@ void main() {
       await tester.pump();
     });
   });
+
+  group('v1.4.0 hidden Telnet toggle & bridge tests', () {
+    test('GreenpacketD2Driver reads and toggles TelnetServiceEnable strictly LAN-only', () async {
+      Map<String, dynamic>? postedBody;
+      final adapter = _MockAdapter((opts) async {
+        if (opts.uri.path == '/web/v1/setting/system/devicemanagement/config') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'TelnetServiceEnable': 'Disable',
+                'SSHServiceEnable': 'Disable',
+                'HttpFromWANEnable': 'Disable',
+                'SSHFromWANEnable': 'Disable',
+              },
+            });
+          }
+          if (opts.method == 'POST') {
+            postedBody = opts.data is Map
+                ? (opts.data as Map).map((k, v) => MapEntry(k.toString(), v))
+                : jsonDecode(opts.data.toString()) as Map<String, dynamic>;
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+          }
+        }
+        return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+      });
+
+      final dio = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapter;
+
+      final drv = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'telnet_t1',
+          name: 'D2',
+          host: '127.0.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio,
+      );
+      drv.adoptAuthenticatedSession(
+        baseUrl: 'https://127.0.0.1',
+        authToken: 'tok-telnet',
+      );
+
+      final initial = await drv.fetchRouterTelnetEnabled();
+      expect(initial, isFalse);
+
+      final res = await drv.setRouterTelnetEnabled(true);
+      expect(res.success, isTrue);
+      expect(postedBody, isNotNull);
+      expect(postedBody!['TelnetServiceEnable'], 'Enable');
+      expect(postedBody!['HttpFromWANEnable'], 'Disable');
+      expect(postedBody!['SSHFromWANEnable'], 'Disable');
+    });
+
+    test('AppController toggles hidden Telnet and activates bridge in Demo Mode', () async {
+      SharedPreferences.setMockInitialValues({});
+      final controller = AppController(
+        storage: _TestStorage(),
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+      await controller.launchDemoMode();
+
+      expect(controller.routerTelnetEnabled, isFalse);
+      expect(controller.isTelnetBridgeActive, isFalse);
+
+      final res = await controller.toggleRouterTelnet(true);
+      expect(res.success, isTrue);
+      expect(controller.routerTelnetEnabled, isTrue);
+      expect(controller.isTelnetBridgeActive, isTrue);
+
+      await controller.disconnect();
+    });
+  });
 }

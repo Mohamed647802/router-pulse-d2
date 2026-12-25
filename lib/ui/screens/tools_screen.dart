@@ -299,6 +299,87 @@ class ToolsScreen extends StatelessWidget {
 
         const SizedBox(height: 18),
 
+        // 4.5) Hidden Telnet Bridge (LAN Only)
+        SectionHeader(
+          title: ar
+              ? 'جسر Telnet المخفي (تثبيت الترددات وتحديد السرعة)'
+              : 'Hidden Telnet Bridge (Band Lock & QoS)',
+        ),
+        AppCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  StatusPill(
+                    label: ctrl.isTelnetBridgeActive
+                        ? (ar ? 'Via Telnet نشط' : 'Via Telnet Active')
+                        : (ar ? 'غير متصل' : 'Inactive'),
+                    color: ctrl.isTelnetBridgeActive
+                        ? AppTheme.successGreen
+                        : AppTheme.warningAmber,
+                    icon: ctrl.isTelnetBridgeActive
+                        ? Icons.check_circle_outline_rounded
+                        : Icons.terminal_rounded,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      ar ? 'محلي على الواي فاي فقط (LAN)' : 'Local Wi-Fi only (LAN)',
+                      style: const TextStyle(fontSize: 12, color: Colors.grey),
+                      textAlign: TextAlign.end,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                secondary: const Icon(Icons.lock_open_rounded, color: AppTheme.vodafoneCrimson),
+                title: Text(
+                  ar
+                      ? 'تفعيل خدمة Telnet المخفية في الراوتر (LAN فقط)'
+                      : 'Enable Hidden Router Telnet (LAN Only)',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(
+                  ar
+                      ? 'فودافون تخفي هذا الزر من صفحة الإعدادات — يرسل أمر التفعيل مباشرة لمسار النظام الداخلي بدون فتح WAN'
+                      : 'Hidden by Vodafone web UI — toggles TelnetServiceEnable directly via system API (LAN only)',
+                ),
+                value: ctrl.routerTelnetEnabled ?? false,
+                onChanged: (v) async {
+                  final res = await ctrl.toggleRouterTelnet(v);
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        backgroundColor: res.success ? AppTheme.successGreen : AppTheme.dangerRed,
+                        content: Text(ar ? res.messageAr : res.messageEn),
+                      ),
+                    );
+                  }
+                },
+              ),
+              const Divider(),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.terminal_rounded, color: AppTheme.infoBlue),
+                title: Text(
+                  ar ? 'إعداد وفحص اتصال جسر Telnet' : 'Configure & Test Telnet Bridge',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(
+                  '${ctrl.activeProfile.telnetUsername}@${ctrl.activeProfile.host}:${ctrl.activeProfile.telnetPort}',
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _showTelnetConfigSheet(context, ctrl),
+              ),
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 18),
+
         // 5) Diagnostics, WebView Fallback & Backup
         SectionHeader(title: ar ? 'التشخيص والتوافق والنسخ الاحتياطي' : 'Diagnostics & Backup'),
         AppCard(
@@ -734,6 +815,199 @@ class ToolsScreen extends StatelessWidget {
             child: Text(ar ? 'استعادة' : 'Restore'),
           ),
         ],
+      ),
+    );
+  }
+
+  void _showTelnetConfigSheet(BuildContext context, AppController ctrl) {
+    final ar = ctrl.isArabic;
+    final userCtrl = TextEditingController(text: ctrl.activeProfile.telnetUsername);
+    final portCtrl = TextEditingController(text: ctrl.activeProfile.telnetPort.toString());
+    final passCtrl = TextEditingController();
+    bool testing = false;
+    bool loadedSavedPass = false;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) {
+          if (!loadedSavedPass) {
+            loadedSavedPass = true;
+            ctrl.storage.getTelnetPassword(ctrl.activeProfile.id).then((saved) {
+              if (saved != null && saved.isNotEmpty && ctx.mounted && passCtrl.text.isEmpty) {
+                passCtrl.text = saved;
+              }
+            });
+          }
+
+          return Padding(
+            padding: EdgeInsets.fromLTRB(
+              20,
+              8,
+              20,
+              MediaQuery.of(ctx).viewInsets.bottom + 24,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    ar ? 'إعداد وفحص اتصال جسر Telnet' : 'Configure & Test Telnet Bridge',
+                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    ar
+                        ? 'يعمل محلياً فقط عبر واي فاي المنزل (${ctrl.activeProfile.host}) لتفعيل Band Lock و QoS الحقيقي.'
+                        : 'LAN-only bridge over home Wi-Fi (${ctrl.activeProfile.host}) for real Band Lock & QoS.',
+                    style: const TextStyle(fontSize: 12, color: Colors.grey),
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    ar ? 'اسم المستخدم:' : 'Username:',
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    children: ['root', 'Vodafone', 'admin'].map((preset) {
+                      final selected = userCtrl.text.trim() == preset;
+                      return ChoiceChip(
+                        label: Text(preset),
+                        selected: selected,
+                        onSelected: (_) => setS(() => userCtrl.text = preset),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: userCtrl,
+                    decoration: InputDecoration(
+                      labelText: ar ? 'اسم مستخدم Telnet' : 'Telnet Username',
+                      prefixIcon: const Icon(Icons.person_outline_rounded),
+                    ),
+                    onChanged: (_) => setS(() {}),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    ar ? 'المنفذ (Port):' : 'Port:',
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    children: ['23', '2323'].map((preset) {
+                      final selected = portCtrl.text.trim() == preset;
+                      return ChoiceChip(
+                        label: Text(preset),
+                        selected: selected,
+                        onSelected: (_) => setS(() => portCtrl.text = preset),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: portCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(
+                      labelText: ar ? 'منفذ Telnet' : 'Telnet Port',
+                      prefixIcon: const Icon(Icons.numbers_rounded),
+                    ),
+                    onChanged: (_) => setS(() {}),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: passCtrl,
+                    obscureText: true,
+                    decoration: InputDecoration(
+                      labelText: ar ? 'كلمة مرور Telnet' : 'Telnet Password',
+                      helperText: ar
+                          ? 'اتركه فارغاً لاستخدام باسورد صفحة الراوتر تلقائياً'
+                          : 'Leave empty to use your router login password',
+                      prefixIcon: const Icon(Icons.key_rounded),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    onPressed: testing
+                        ? null
+                        : () async {
+                            setS(() => testing = true);
+                            final parsedPort =
+                                int.tryParse(portCtrl.text.trim()) ?? 23;
+                            final res = await ctrl.configureAndTestTelnetBridge(
+                              enabled: true,
+                              port: parsedPort.clamp(1, 65535),
+                              username: userCtrl.text.trim(),
+                              password: passCtrl.text.isEmpty ? null : passCtrl.text,
+                            );
+                            if (ctx.mounted) {
+                              setS(() => testing = false);
+                              if (res.success) {
+                                Navigator.pop(ctx);
+                              }
+                            }
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  backgroundColor: res.success
+                                      ? AppTheme.successGreen
+                                      : AppTheme.dangerRed,
+                                  content: Text(ar ? res.messageAr : res.messageEn),
+                                ),
+                              );
+                            }
+                          },
+                    icon: testing
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.bolt_rounded),
+                    label: Text(
+                      ar ? 'فحص وتفعيل الجسر الآن' : 'Test & Activate Bridge',
+                    ),
+                  ),
+                  if (ctrl.activeProfile.enableTelnet || ctrl.isTelnetBridgeActive) ...[
+                    const SizedBox(height: 6),
+                    TextButton(
+                      onPressed: testing
+                          ? null
+                          : () async {
+                              final parsedPort =
+                                  int.tryParse(portCtrl.text.trim()) ?? 23;
+                              final res = await ctrl.configureAndTestTelnetBridge(
+                                enabled: false,
+                                port: parsedPort.clamp(1, 65535),
+                                username: userCtrl.text.trim(),
+                              );
+                              if (ctx.mounted) Navigator.pop(ctx);
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(ar ? res.messageAr : res.messageEn),
+                                  ),
+                                );
+                              }
+                            },
+                      child: Text(
+                        ar ? 'إيقاف جسر Telnet في التطبيق' : 'Disable Telnet Bridge in App',
+                        style: const TextStyle(color: AppTheme.dangerRed),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
   }

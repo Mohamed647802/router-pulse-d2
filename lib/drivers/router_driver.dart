@@ -110,6 +110,18 @@ abstract class RouterDriver {
   Future<DriverActionResult> syncScheduledReboot({required bool enabled}) async =>
       DriverActionResult.ok('تم الحفظ محلياً', 'Saved locally');
 
+  bool get isTelnetBridgeActive => false;
+  Future<bool?> fetchRouterTelnetEnabled() async => null;
+  Future<DriverActionResult> setRouterTelnetEnabled(bool enabled) async =>
+      DriverActionResult.fail('غير مدعوم على هذا الموديل', 'Not supported on this model');
+  Future<DriverActionResult> activateTelnetBridge({
+    required bool enabled,
+    int port = 23,
+    String username = 'root',
+    String? password,
+  }) async =>
+      DriverActionResult.fail('غير مدعوم على هذا الموديل', 'Not supported on this model');
+
   /// Diagnostic endpoint probe for real firmware compatibility inspection.
   Future<List<EndpointLogEntry>> probeRouterEndpoints();
 }
