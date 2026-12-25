@@ -40,20 +40,36 @@ class WifiConfig {
   });
 
   /// Standard Wi-Fi QR payload readable by Android & iOS cameras.
-  String qrPayload({bool fiveGhz = false, bool guest = false}) {
-    final s = guest
-        ? guestSsid
-        : (fiveGhz && ssid5.isNotEmpty ? ssid5 : ssid24);
-    final p = guest
-        ? guestPassword
-        : (fiveGhz && password5.isNotEmpty ? password5 : password24);
+  String qrPayload({
+    bool fiveGhz = false,
+    bool guest = false,
+    String? overrideSsid,
+    String? overridePassword,
+  }) {
+    final s = (overrideSsid ??
+            (guest
+                ? guestSsid
+                : (fiveGhz && ssid5.isNotEmpty ? ssid5 : ssid24)))
+        .trim();
+    final p = overridePassword ??
+        (guest
+            ? guestPassword
+            : (fiveGhz && password5.isNotEmpty ? password5 : password24));
     final h = guest ? false : (fiveGhz ? hidden5 : hidden24);
-    final t = p.isEmpty ? 'nopass' : 'WPA';
-    return 'WIFI:T:$t;S:${_escape(s)};P:${_escape(p)};H:${h ? 'true' : 'false'};;';
+    final hiddenPart = h ? 'H:true;' : '';
+    if (p.isEmpty) {
+      return 'WIFI:T:nopass;S:${_escape(s)};$hiddenPart;';
+    }
+    final t = securityMode.toUpperCase().contains('WEP') ? 'WEP' : 'WPA';
+    return 'WIFI:T:$t;S:${_escape(s)};P:${_escape(p)};$hiddenPart;';
   }
 
-  String _escape(String v) =>
-      v.replaceAll(r'\', r'\\').replaceAll(';', r'\;').replaceAll(',', r'\,').replaceAll(':', r'\:');
+  String _escape(String v) => v
+      .replaceAll(r'\', r'\\')
+      .replaceAll(';', r'\;')
+      .replaceAll(',', r'\,')
+      .replaceAll(':', r'\:')
+      .replaceAll('"', r'\"');
 
   WifiConfig copyWith({
     String? ssid24,

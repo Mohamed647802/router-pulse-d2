@@ -1,7 +1,6 @@
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../core/l10n/app_strings.dart';
 import '../../core/theme/app_theme.dart';
@@ -9,6 +8,7 @@ import '../../core/utils/formatters.dart';
 import '../../models/wifi_config.dart';
 import '../../providers/app_controller.dart';
 import '../widgets/common_widgets.dart';
+import '../widgets/wifi_qr_dialog.dart';
 
 class WifiScreen extends StatefulWidget {
   const WifiScreen({super.key});
@@ -118,48 +118,13 @@ class _WifiScreenState extends State<WifiScreen> {
   }
 
   void _openQrModal(BuildContext context, WifiConfig cfg, {bool fiveGhz = false, bool guest = false}) {
-    final ar = context.read<AppController>().isArabic;
-    final title = guest
-        ? cfg.guestSsid
-        : (fiveGhz && cfg.ssid5.isNotEmpty ? cfg.ssid5 : cfg.ssid24);
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(ar ? 'مشاركة الواي فاي بكود QR' : 'Share Wi-Fi via QR'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(18),
-              ),
-              child: QrImageView(
-                data: cfg.qrPayload(fiveGhz: fiveGhz, guest: guest),
-                size: 210,
-                backgroundColor: Colors.white,
-              ),
-            ),
-            const SizedBox(height: 12),
-            Text(title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-            const SizedBox(height: 4),
-            Text(
-              ar
-                  ? 'امسح الكود بكاميرا أي هاتف للاتصال فوراً بدون كتابة كلمة المرور'
-                  : 'Scan with any phone camera to connect instantly without typing the password',
-              textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 12, color: Colors.grey),
-            ),
-          ],
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(ar ? 'إغلاق' : 'Close'),
-          ),
-        ],
-      ),
+    final ctrl = context.read<AppController>();
+    showWifiQrDialog(
+      context,
+      ctrl,
+      overrideConfig: cfg,
+      fiveGhz: fiveGhz,
+      guest: guest,
     );
   }
 

@@ -6,6 +6,8 @@ import '../../core/l10n/app_strings.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../../models/connected_device.dart';
+import '../../models/network_tools_models.dart';
+import '../../models/router_capabilities.dart';
 import '../../providers/app_controller.dart';
 import '../widgets/common_widgets.dart';
 
@@ -53,10 +55,22 @@ class _DevicesScreenState extends State<DevicesScreen>
     final blockedDevices =
         ctrl.devices.where((d) => d.isBlocked && matches(d)).toList();
 
+    final mf = ctrl.macFilterState;
+    final mfColor = switch (mf.mode) {
+      MacFilterMode.disabled => Colors.grey,
+      MacFilterMode.blacklist => AppTheme.dangerRed,
+      MacFilterMode.whitelist => AppTheme.infoBlue,
+    };
+    final mfLabel = switch (mf.mode) {
+      MacFilterMode.disabled => ar ? 'الفلتر: متوقف' : 'Filter: Off',
+      MacFilterMode.blacklist => ar ? 'القائمة السوداء (${mf.macs.length})' : 'Blacklist (${mf.macs.length})',
+      MacFilterMode.whitelist => ar ? 'القائمة البيضاء (${mf.macs.length})' : 'Whitelist (${mf.macs.length})',
+    };
+
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
           child: TextField(
             decoration: InputDecoration(
               hintText: ar ? 'ابحث بالاسم أو الـ IP أو MAC...' : 'Search by name, IP, or MAC...',
@@ -64,6 +78,72 @@ class _DevicesScreenState extends State<DevicesScreen>
               isDense: true,
             ),
             onChanged: (v) => setState(() => _search = v),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: AppCard(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    StatusPill(
+                      label: mfLabel,
+                      color: mfColor,
+                      icon: switch (mf.mode) {
+                        MacFilterMode.disabled => Icons.filter_alt_off_rounded,
+                        MacFilterMode.blacklist => Icons.block_rounded,
+                        MacFilterMode.whitelist => Icons.verified_user_rounded,
+                      },
+                    ),
+                    const Spacer(),
+                    if (mf.source != 'none')
+                      Text(
+                        mf.source,
+                        style: const TextStyle(fontSize: 10.5, color: Colors.grey),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                        ),
+                        onPressed: () => _showMacFilterManagerSheet(context, ctrl),
+                        icon: const Icon(Icons.shield_rounded, size: 16),
+                        label: Text(
+                          ar ? 'القائمة البيضاء / السوداء' : 'Whitelist / Blacklist',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                        ),
+                        onPressed: () => _showBulkSpeedLimitSheet(context, ctrl),
+                        icon: const Icon(Icons.speed_rounded, size: 16),
+                        label: Text(
+                          ar ? 'تحديد السرعة الجماعي' : 'Bulk Speed Limit',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
         TabBar(
@@ -326,29 +406,71 @@ class _DevicesScreenState extends State<DevicesScreen>
 
                 const SizedBox(height: 12),
 
-                // Block / Unblock Button with Admin Phone Safety
+                // Block / Unblock Button with Admin Self-Block Warning Dialog
                 if (!device.isBlocked)
                   FilledButton.icon(
                     style: FilledButton.styleFrom(
                       backgroundColor: device.isAdminDevice
-                          ? Colors.grey
+                          ? AppTheme.warningAmber
                           : AppTheme.dangerRed,
                     ),
-                    onPressed: device.isAdminDevice
-                        ? null
-                        : () async {
-                            final res = await ctrl.blockDevice(device);
-                            if (ctx.mounted) {
-                              Navigator.pop(ctx);
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text(ar ? res.messageAr : res.messageEn)),
-                              );
-                            }
-                          },
+                    onPressed: () async {
+                      bool allowSelf = false;
+                      if (device.isAdminDevice) {
+                        final confirm = await showDialog<bool>(
+                          context: ctx,
+                          builder: (dCtx) => AlertDialog(
+                            title: Row(
+                              children: [
+                                const Icon(Icons.warning_amber_rounded, color: AppTheme.dangerRed),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    ar ? 'تحذير: حظر جهازك أنت!' : 'Warning: Blocking Your Own Phone!',
+                                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            content: Text(
+                              ar
+                                  ? 'هذا هو الهاتف الذي تتحكم منه بالراوتر حالياً (${device.ip}). إذا حظرته سينقطع اتصالك بالراوتر فوراً ولن تتمكن من فك الحظر إلا من جهاز آخر أو بإعادة ضبط الراوتر! هل أنت متأكد؟'
+                                  : 'This is the phone currently managing the router (${device.ip}). Blocking it will immediately disconnect you from the router. Are you sure?',
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(dCtx, false),
+                                child: Text(ar ? 'إلغاء' : 'Cancel'),
+                              ),
+                              FilledButton(
+                                style: FilledButton.styleFrom(backgroundColor: AppTheme.dangerRed),
+                                onPressed: () => Navigator.pop(dCtx, true),
+                                child: Text(ar ? 'تأكيد الحظر' : 'Confirm Block'),
+                              ),
+                            ],
+                          ),
+                        );
+                        if (confirm != true) return;
+                        allowSelf = true;
+                      }
+                      final res = await ctrl.blockDevice(
+                        device,
+                        allowAdminSelfBlock: allowSelf,
+                      );
+                      if (ctx.mounted) {
+                        Navigator.pop(ctx);
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            backgroundColor: res.success ? null : AppTheme.warningAmber,
+                            content: Text(ar ? res.messageAr : res.messageEn),
+                          ),
+                        );
+                      }
+                    },
                     icon: const Icon(Icons.block_rounded),
                     label: Text(
                       device.isAdminDevice
-                          ? (ar ? 'لا يمكن حظر هاتف الأدمن الحالي' : 'Cannot block admin phone')
+                          ? (ar ? 'حظر جهازي (مع تحذير)' : 'Block My Phone (Warning)')
                           : (ar ? 'حظر هذا الجهاز فوراً (MAC Block)' : 'Block Device Immediately'),
                     ),
                   )
@@ -371,6 +493,489 @@ class _DevicesScreenState extends State<DevicesScreen>
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  void _showMacFilterManagerSheet(BuildContext context, AppController ctrl) {
+    final ar = ctrl.isArabic;
+    final initial = ctrl.macFilterState;
+    MacFilterMode mode = initial.mode;
+    final selectedMacs = initial.macs.map(Formatters.normalizeMac).toSet();
+    final manualMacCtrl = TextEditingController();
+    final adminMacs = ctrl.devices
+        .where((d) => d.isAdminDevice)
+        .map((d) => d.normalizedMac)
+        .toSet();
+    final knownMap = <String, ConnectedDevice>{
+      for (final d in ctrl.devices) d.normalizedMac: d,
+    };
+    bool applying = false;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) {
+          final allMacs = <String>[
+            ...ctrl.devices.map((d) => d.normalizedMac),
+            ...selectedMacs.where((m) => !knownMap.containsKey(m)),
+          ];
+
+          Future<void> submit() async {
+            var macList = selectedMacs.toList();
+
+            if (mode == MacFilterMode.blacklist && macList.any(adminMacs.contains)) {
+              final choice = await showDialog<String>(
+                context: ctx,
+                builder: (dCtx) => AlertDialog(
+                  title: Row(
+                    children: [
+                      const Icon(Icons.warning_amber_rounded, color: AppTheme.dangerRed),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          ar ? 'تحذير: جهازك في القائمة السوداء!' : 'Warning: Admin Phone Blacklisted!',
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
+                        ),
+                      ),
+                    ],
+                  ),
+                  content: Text(
+                    ar
+                        ? 'لقد اخترت هاتفك الحالي ضمن القائمة السوداء (Blacklist)! عند التطبيق سيتم حظر اتصالك بالراوتر فوراً. هل تريد إزالة جهازك والمتابعة أم تأكيد الحظر؟'
+                        : 'Your current admin phone is included in the Blacklist! Applying this will immediately cut off your connection. Remove your phone and continue, or proceed anyway?',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(dCtx, 'cancel'),
+                      child: Text(ar ? 'إلغاء' : 'Cancel'),
+                    ),
+                    FilledButton.tonal(
+                      onPressed: () => Navigator.pop(dCtx, 'remove_admin'),
+                      child: Text(ar ? 'إزالة جهازي والمتابعة' : 'Remove My Phone & Apply'),
+                    ),
+                    FilledButton(
+                      style: FilledButton.styleFrom(backgroundColor: AppTheme.dangerRed),
+                      onPressed: () => Navigator.pop(dCtx, 'proceed'),
+                      child: Text(ar ? 'تأكيد الحظر' : 'Confirm Block'),
+                    ),
+                  ],
+                ),
+              );
+              if (choice == null || choice == 'cancel') return;
+              if (choice == 'remove_admin') {
+                selectedMacs.removeAll(adminMacs);
+                macList = selectedMacs.toList();
+              }
+            }
+
+            if (mode == MacFilterMode.whitelist &&
+                adminMacs.isNotEmpty &&
+                !macList.any(adminMacs.contains)) {
+              final choice = await showDialog<String>(
+                context: ctx,
+                builder: (dCtx) => AlertDialog(
+                  title: Row(
+                    children: [
+                      const Icon(Icons.shield_outlined, color: AppTheme.dangerRed),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          ar ? 'تحذير: ستفقد اتصالك بالراوتر!' : 'Warning: Self-Lockout Detected!',
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
+                        ),
+                      ),
+                    ],
+                  ),
+                  content: Text(
+                    ar
+                        ? 'القائمة البيضاء (Whitelist) تسمح فقط للأجهزة المختارة بالاتصال وتمنع الباقي، وجهازك الحالي غير مضاف فيها! نوصي بإضافة جهازك تلقائياً قبل التطبيق.'
+                        : 'Whitelist only allows selected devices and blocks everyone else, and your current admin phone is NOT in the list! We recommend adding your phone automatically first.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(dCtx, 'cancel'),
+                      child: Text(ar ? 'إلغاء' : 'Cancel'),
+                    ),
+                    FilledButton(
+                      style: FilledButton.styleFrom(backgroundColor: AppTheme.successGreen),
+                      onPressed: () => Navigator.pop(dCtx, 'add_admin'),
+                      child: Text(ar ? 'إضافة جهازي تلقائياً والمتابعة' : 'Add My Phone & Apply'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(dCtx, 'proceed'),
+                      child: Text(
+                        ar ? 'المتابعة بدون جهازي' : 'Continue Anyway',
+                        style: const TextStyle(color: AppTheme.dangerRed),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+              if (choice == null || choice == 'cancel') return;
+              if (choice == 'add_admin') {
+                selectedMacs.addAll(adminMacs);
+                macList = selectedMacs.toList();
+              }
+            }
+
+            setS(() => applying = true);
+            final res = await ctrl.applyMacFilter(mode: mode, macs: macList);
+            if (!ctx.mounted) return;
+            setS(() => applying = false);
+            Navigator.pop(ctx);
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                backgroundColor: res.success ? null : AppTheme.warningAmber,
+                content: Text(ar ? res.messageAr : res.messageEn),
+              ),
+            );
+          }
+
+          return DraggableScrollableSheet(
+            expand: false,
+            initialChildSize: 0.82,
+            maxChildSize: 0.94,
+            minChildSize: 0.5,
+            builder: (ctx, scrollCtrl) => Padding(
+              padding: EdgeInsets.fromLTRB(
+                18,
+                4,
+                18,
+                MediaQuery.of(ctx).viewInsets.bottom + 18,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    ar ? 'إدارة القائمة البيضاء والسوداء (MAC)' : 'Whitelist & Blacklist Manager',
+                    style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+                  ),
+                  const SizedBox(height: 10),
+                  SegmentedButton<MacFilterMode>(
+                    segments: [
+                      ButtonSegment(
+                        value: MacFilterMode.disabled,
+                        label: Text(ar ? 'معطل' : 'Off'),
+                      ),
+                      ButtonSegment(
+                        value: MacFilterMode.blacklist,
+                        label: Text(ar ? 'سوداء (حظر)' : 'Blacklist'),
+                      ),
+                      ButtonSegment(
+                        value: MacFilterMode.whitelist,
+                        label: Text(ar ? 'بيضاء (سماح)' : 'Whitelist'),
+                      ),
+                    ],
+                    selected: {mode},
+                    onSelectionChanged: (sel) => setS(() => mode = sel.first),
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: (mode == MacFilterMode.whitelist
+                              ? AppTheme.infoBlue
+                              : (mode == MacFilterMode.blacklist
+                                  ? AppTheme.dangerRed
+                                  : Colors.grey))
+                          .withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      switch (mode) {
+                        MacFilterMode.disabled => ar
+                            ? 'الفلتر متوقف: يُسمح لجميع الأجهزة بالاتصال بالراوتر.'
+                            : 'Filter off: all devices may connect to the router.',
+                        MacFilterMode.blacklist => ar
+                            ? 'القائمة السوداء (Blacklist): اختر الأجهزة التي تريد حظرها ومنعها من الإنترنت.'
+                            : 'Blacklist: select the devices you want to BLOCK from the router.',
+                        MacFilterMode.whitelist => ar
+                            ? 'القائمة البيضاء (Whitelist): اختر الأجهزة المسموح لها فقط؛ أي جهاز غير مختار سيتم منعه!'
+                            : 'Whitelist: select the ONLY devices allowed to connect; all others are blocked!',
+                      },
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: manualMacCtrl,
+                          decoration: InputDecoration(
+                            labelText: ar ? 'إضافة MAC يدوياً (AA:BB:CC:DD:EE:FF)' : 'Add MAC manually',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.tonal(
+                        onPressed: () {
+                          final norm = Formatters.normalizeMac(manualMacCtrl.text);
+                          if (RegExp(r'^[0-9A-F]{2}(:[0-9A-F]{2}){5}$').hasMatch(norm)) {
+                            setS(() {
+                              selectedMacs.add(norm);
+                              manualMacCtrl.clear();
+                            });
+                          } else {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  ar ? 'صيغة MAC غير صحيحة' : 'Invalid MAC address format',
+                                ),
+                              ),
+                            );
+                          }
+                        },
+                        child: Text(ar ? 'إضافة' : 'Add'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    children: [
+                      ActionChip(
+                        label: Text(ar ? 'تحديد الكل' : 'Select All'),
+                        onPressed: () => setS(() => selectedMacs.addAll(allMacs)),
+                      ),
+                      ActionChip(
+                        label: Text(ar ? 'مسح التحديد' : 'Clear'),
+                        onPressed: () => setS(selectedMacs.clear),
+                      ),
+                      if (adminMacs.isNotEmpty)
+                        ActionChip(
+                          label: Text(ar ? 'إضافة جهازي' : 'Add My Phone'),
+                          onPressed: () => setS(() => selectedMacs.addAll(adminMacs)),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Expanded(
+                    child: ListView.builder(
+                      controller: scrollCtrl,
+                      itemCount: allMacs.length,
+                      itemBuilder: (context, idx) {
+                        final mac = allMacs[idx];
+                        final d = knownMap[mac];
+                        final isAdmin = d?.isAdminDevice ?? false;
+                        final checked = selectedMacs.contains(mac);
+                        return CheckboxListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          value: checked,
+                          title: Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  d?.displayName ?? mac,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontWeight: FontWeight.w800),
+                                ),
+                              ),
+                              if (isAdmin) ...[
+                                const SizedBox(width: 6),
+                                StatusPill(
+                                  label: ar ? 'جهازك (الأدمن)' : 'Your Phone',
+                                  color: AppTheme.successGreen,
+                                ),
+                              ],
+                            ],
+                          ),
+                          subtitle: Text(
+                            d != null ? '${d.ip} • $mac' : mac,
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                          onChanged: (v) {
+                            setS(() {
+                              if (v == true) {
+                                selectedMacs.add(mac);
+                              } else {
+                                selectedMacs.remove(mac);
+                              }
+                            });
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  FilledButton.icon(
+                    onPressed: applying ? null : submit,
+                    icon: applying
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                          )
+                        : const Icon(Icons.check_circle_rounded),
+                    label: Text(
+                      ar
+                          ? 'تطبيق على الراوتر (${selectedMacs.length} جهاز)'
+                          : 'Apply to Router (${selectedMacs.length} device(s))',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  void _showBulkSpeedLimitSheet(BuildContext context, AppController ctrl) {
+    final ar = ctrl.isArabic;
+    bool targetAll = true;
+    final selectedMacs = <String>{};
+    double speedCap = 2.0; // 0 = unlimited
+    bool applying = false;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) {
+          final candidates = ctrl.devices.where((d) => d.isOnline && !d.isBlocked).toList();
+          return Padding(
+            padding: EdgeInsets.fromLTRB(
+              18,
+              4,
+              18,
+              MediaQuery.of(ctx).viewInsets.bottom + 20,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          ar ? 'تحديد السرعة الجماعي (QoS)' : 'Bulk Speed Limit (QoS)',
+                          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+                        ),
+                      ),
+                      CapabilityBadge(
+                        support: ctrl.capabilities.perDeviceSpeedLimit,
+                        isArabic: ar,
+                      ),
+                    ],
+                  ),
+                  if (ctrl.capabilities.perDeviceSpeedLimit == FeatureSupport.unsupported)
+                    Container(
+                      margin: const EdgeInsets.only(top: 10),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: AppTheme.warningAmber.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        ar
+                            ? 'تحديد السرعة الفعلي يتطلب تفعيل جسر Telnet (Linux tc) من قسم الأدوات أولاً لأن سوفتوير D2-220G1 لا يوفّر QoS عبر HTTP.'
+                            : 'Genuine speed throttling requires enabling the Telnet Bridge (Linux tc) in Tools because D2-220G1 firmware lacks HTTP QoS.',
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  const SizedBox(height: 12),
+                  SegmentedButton<bool>(
+                    segments: [
+                      ButtonSegment(
+                        value: true,
+                        label: Text(ar ? 'كل الأجهزة المتصلة' : 'All Online Devices'),
+                      ),
+                      ButtonSegment(
+                        value: false,
+                        label: Text(ar ? 'أجهزة محددة' : 'Selected Devices'),
+                      ),
+                    ],
+                    selected: {targetAll},
+                    onSelectionChanged: (sel) => setS(() => targetAll = sel.first),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    speedCap <= 0
+                        ? (ar ? 'إلغاء الحد (سرعة مفتوحة)' : 'Unlimited Speed (Remove Limit)')
+                        : '${ar ? "الحد المختار:" : "Selected Cap:"} ${speedCap.toStringAsFixed(1)} Mbps',
+                    style: const TextStyle(fontWeight: FontWeight.w800, color: AppTheme.vodafoneCrimson),
+                  ),
+                  Slider(
+                    value: speedCap.clamp(0, 50),
+                    min: 0,
+                    max: 50,
+                    divisions: 50,
+                    onChanged: (v) => setS(() => speedCap = v),
+                  ),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [1.0, 2.0, 5.0, 10.0, 20.0, 0.0].map((m) {
+                      return ChoiceChip(
+                        label: Text(m == 0 ? (ar ? 'مفتوح' : 'Unlimited') : '${m.toStringAsFixed(0)} Mbps'),
+                        selected: (speedCap - m).abs() < 0.05,
+                        onSelected: (_) => setS(() => speedCap = m),
+                      );
+                    }).toList(),
+                  ),
+                  if (!targetAll) ...[
+                    const SizedBox(height: 12),
+                    ...candidates.map(
+                      (d) => CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        value: selectedMacs.contains(d.normalizedMac),
+                        title: Text(d.isAdminDevice ? '${d.displayName} (أنت)' : d.displayName),
+                        subtitle: Text('${d.ip} • ${d.normalizedMac}', style: const TextStyle(fontSize: 11)),
+                        onChanged: (v) {
+                          setS(() {
+                            if (v == true) {
+                              selectedMacs.add(d.normalizedMac);
+                            } else {
+                              selectedMacs.remove(d.normalizedMac);
+                            }
+                          });
+                        },
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 14),
+                  FilledButton.icon(
+                    onPressed: applying
+                        ? null
+                        : () async {
+                            final targets = targetAll
+                                ? candidates.where((d) => !d.isAdminDevice).toList()
+                                : candidates
+                                    .where((d) => selectedMacs.contains(d.normalizedMac))
+                                    .toList();
+                            setS(() => applying = true);
+                            final res = await ctrl.applySpeedLimitToDevices(
+                              targets: targets,
+                              downloadMbps: speedCap <= 0 ? null : speedCap,
+                            );
+                            if (!ctx.mounted) return;
+                            setS(() => applying = false);
+                            Navigator.pop(ctx);
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                backgroundColor: res.success ? null : AppTheme.warningAmber,
+                                content: Text(ar ? res.messageAr : res.messageEn),
+                              ),
+                            );
+                          },
+                    icon: const Icon(Icons.speed_rounded),
+                    label: Text(ar ? 'تطبيق السرعة' : 'Apply Speed Limit'),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
   }

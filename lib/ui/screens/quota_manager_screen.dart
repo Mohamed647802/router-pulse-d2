@@ -5,6 +5,8 @@ import 'package:provider/provider.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/formatters.dart';
+import '../../models/quota_config.dart';
+import '../../models/router_capabilities.dart';
 import '../../providers/app_controller.dart';
 import '../widgets/common_widgets.dart';
 
@@ -24,11 +26,27 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
   late bool _a80;
   late bool _a95;
 
+  // Daily limit state
+  late bool _dailyLimitEnabled;
+  late TextEditingController _dailyLimitGbCtrl;
+  late String _dailyLimitAction;
+  late double _dailyThrottleMbps;
+  late Set<String> _dailyTargetMacs;
+  bool _savingDaily = false;
+  bool _runningDailyAction = false;
+
+  // Day-by-day calculator state
+  int _calcMode = 0; // 0 = multi-select days, 1 = start date -> end date range
+  final Set<String> _selectedDayKeys = {};
+  late DateTime _rangeStart;
+  late DateTime _rangeEnd;
+
   @override
   void initState() {
     super.initState();
     final ctrl = context.read<AppController>();
     final q = ctrl.quotaConfig;
+    final now = DateTime.now();
     _gbCtrl = TextEditingController(text: q.totalPackageGb.toStringAsFixed(0));
     _cycleDaysCtrl = TextEditingController(text: q.cycleLengthDays.toString());
     final currentUsed = q.computeUsedGb(ctrl.status?.totalWanBytes ?? 0);
@@ -37,6 +55,16 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
     _a50 = q.alert50;
     _a80 = q.alert80;
     _a95 = q.alert95;
+
+    _dailyLimitEnabled = q.dailyLimitEnabled;
+    _dailyLimitGbCtrl = TextEditingController(text: q.dailyLimitGb.toStringAsFixed(q.dailyLimitGb % 1 == 0 ? 0 : 1));
+    _dailyLimitAction = q.dailyLimitAction;
+    _dailyThrottleMbps = q.dailyThrottleMbps;
+    _dailyTargetMacs = q.dailyActionTargetMacs.map(Formatters.normalizeMac).toSet();
+
+    _rangeStart = now.subtract(const Duration(days: 6));
+    _rangeEnd = now;
+    _selectedDayKeys.add(QuotaConfig.dateKey(now));
   }
 
   @override
@@ -44,6 +72,7 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
     _gbCtrl.dispose();
     _cycleDaysCtrl.dispose();
     _calibrateUsedCtrl.dispose();
+    _dailyLimitGbCtrl.dispose();
     super.dispose();
   }
 
@@ -56,6 +85,31 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
     );
     if (picked != null) {
       setState(() => _startDate = picked);
+    }
+  }
+
+  Future<void> _pickCalcDate({required bool isStart}) async {
+    final initial = isStart ? _rangeStart : _rangeEnd;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: DateTime(2024),
+      lastDate: DateTime(2030),
+    );
+    if (picked != null) {
+      setState(() {
+        if (isStart) {
+          _rangeStart = picked;
+          if (_rangeStart.isAfter(_rangeEnd)) {
+            _rangeEnd = picked;
+          }
+        } else {
+          _rangeEnd = picked;
+          if (_rangeEnd.isBefore(_rangeStart)) {
+            _rangeStart = picked;
+          }
+        }
+      });
     }
   }
 
@@ -92,6 +146,53 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
     }
   }
 
+  Future<void> _saveDailyLimit() async {
+    final ctrl = context.read<AppController>();
+    setState(() => _savingDaily = true);
+    final limitGb = double.tryParse(_dailyLimitGbCtrl.text.trim()) ?? 5.0;
+    final updated = ctrl.quotaConfig.copyWith(
+      dailyLimitEnabled: _dailyLimitEnabled,
+      dailyLimitGb: limitGb > 0 ? limitGb : 5.0,
+      dailyLimitAction: _dailyLimitAction,
+      dailyThrottleMbps: _dailyThrottleMbps,
+      dailyActionTargetMacs: _dailyTargetMacs.toList(),
+      lastDailyActionTriggeredDate: '',
+    );
+    await ctrl.updateQuotaConfig(updated);
+    if (!mounted) return;
+    setState(() => _savingDaily = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ctrl.isArabic
+              ? 'تم حفظ قاعدة الحد اليومي (${updated.dailyLimitGb} GB)'
+              : 'Daily limit rule saved (${updated.dailyLimitGb} GB)',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _runDailyActionNow() async {
+    final ctrl = context.read<AppController>();
+    setState(() => _runningDailyAction = true);
+    await _saveDailyLimit();
+    final res = await ctrl.executeDailyLimitAction();
+    if (!mounted) return;
+    setState(() => _runningDailyAction = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        backgroundColor: res.success ? null : AppTheme.warningAmber,
+        content: Text(ctrl.isArabic ? res.messageAr : res.messageEn),
+      ),
+    );
+  }
+
+  String _formatDayLabel(String key) {
+    final parsed = DateTime.tryParse(key);
+    if (parsed == null) return key;
+    return DateFormat('yyyy/MM/dd (EEE)').format(parsed);
+  }
+
   @override
   Widget build(BuildContext context) {
     final ctrl = context.watch<AppController>();
@@ -99,20 +200,36 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
     final q = ctrl.quotaConfig;
     final wanBytes = ctrl.status?.totalWanBytes ?? 0;
     final now = DateTime.now();
+    final todayKey = QuotaConfig.dateKey(now);
 
     final usedGb = q.computeUsedGb(wanBytes);
     final remGb = q.computeRemainingGb(wanBytes);
     final pct = q.computeUsedPercent(wanBytes);
     final avgDaily = q.averageDailyUsageGb(wanBytes, now);
     final recDaily = q.recommendedDailyGb(wanBytes, now);
+    final todayGb = q.todayUsageGb(now);
     final activeStart = q.activeCycleStart(now);
     final activeEnd = q.activeCycleEnd(now);
 
-    final dailyEntries = q.dailyUsageGb.entries.toList()
-      ..sort((a, b) => a.key.compareTo(b.key));
-    final recent7 = dailyEntries.length > 7
-        ? dailyEntries.sublist(dailyEntries.length - 7)
-        : dailyEntries;
+    // Ensure today is always shown in the day-by-day list
+    final mergedDays = Map<String, double>.from(q.dailyUsageGb);
+    mergedDays.putIfAbsent(todayKey, () => 0.0);
+    final dailyAsc = mergedDays.entries.toList()..sort((a, b) => a.key.compareTo(b.key));
+    final dailyDesc = dailyAsc.reversed.toList();
+    final recent14 = dailyAsc.length > 14 ? dailyAsc.sublist(dailyAsc.length - 14) : dailyAsc;
+
+    final dailyCapVal = (double.tryParse(_dailyLimitGbCtrl.text.trim()) ?? q.dailyLimitGb).clamp(0.1, 10000.0);
+    final dailyProgress = (todayGb / dailyCapVal).clamp(0.0, 1.0);
+
+    // Calculator totals
+    final selectedSumGb = q.sumSelectedDaysGb(_selectedDayKeys);
+    final selectedCount = _selectedDayKeys.length;
+    final selectedAvgGb = selectedCount > 0 ? selectedSumGb / selectedCount : 0.0;
+
+    final rangeEntries = q.entriesInRange(_rangeStart, _rangeEnd);
+    final rangeSumGb = q.sumRangeGb(_rangeStart, _rangeEnd);
+    final rangeDaysSpan = (_rangeEnd.difference(_rangeStart).inDays.abs() + 1).clamp(1, 3650);
+    final rangeAvgGb = rangeSumGb / rangeDaysSpan;
 
     // Per-user usage ranking
     final devicesWithUsage = ctrl.devices
@@ -120,12 +237,17 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
         .toList()
       ..sort((a, b) => (b.totalBytes ?? 0).compareTo(a.totalBytes ?? 0));
 
+    final isThrottleAction =
+        _dailyLimitAction == 'throttle_all' || _dailyLimitAction == 'throttle_selected';
+    final isSelectedAction =
+        _dailyLimitAction == 'throttle_selected' || _dailyLimitAction == 'block_selected';
+
     return Scaffold(
       appBar: AppBar(
-        title: Text(ar ? 'إدارة الباقة المرنة والاستهلاك' : 'Flexible Quota Manager'),
+        title: Text(ar ? 'إدارة الباقة والاستهلاك اليومي' : 'Quota & Daily Usage Manager'),
       ),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 30),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
         children: [
           // Current Cycle Summary Card
           AppCard(
@@ -159,6 +281,13 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                   children: [
                     Expanded(
                       child: _StatTile(
+                        title: ar ? 'اليوم (حقيقي)' : 'Today (Real)',
+                        value: Formatters.formatGb(todayGb),
+                        color: q.isDailyLimitReached(now) ? AppTheme.dangerRed : AppTheme.cyanAccent,
+                      ),
+                    ),
+                    Expanded(
+                      child: _StatTile(
                         title: ar ? 'المستهلك' : 'Used',
                         value: Formatters.formatGb(usedGb),
                       ),
@@ -171,7 +300,7 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                     ),
                     Expanded(
                       child: _StatTile(
-                        title: ar ? 'الأيام المتبقية' : 'Days Left',
+                        title: ar ? 'الأيام' : 'Days Left',
                         value: '${q.daysRemaining(now)}',
                       ),
                     ),
@@ -198,6 +327,449 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                 Text(
                   '${DateFormat('yyyy/MM/dd').format(activeStart)}  →  ${DateFormat('yyyy/MM/dd').format(activeEnd)}',
                   style: const TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 18),
+
+          // Daily GB Limit & Auto-Action Card
+          SectionHeader(
+            title: ar ? 'الحد اليومي والإجراء التلقائي' : 'Daily GB Limit & Auto-Action',
+          ),
+          AppCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    ar ? 'تفعيل حد أقصى للاستخدام اليومي' : 'Enable Daily GB Cap',
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                  subtitle: Text(
+                    ar
+                        ? 'ينبهك وينفّذ إجراءً تلقائياً فور وصول استهلاك اليوم للحد'
+                        : 'Alerts and executes an action when today reaches the cap',
+                    style: const TextStyle(fontSize: 11.5, color: Colors.grey),
+                  ),
+                  value: _dailyLimitEnabled,
+                  onChanged: (v) => setState(() => _dailyLimitEnabled = v),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      ar ? 'استهلاك اليوم مقارنة بالحد:' : "Today's usage vs cap:",
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                    Text(
+                      '${Formatters.formatGb(todayGb)} / ${Formatters.formatGb(dailyCapVal)}',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w900,
+                        color: dailyProgress >= 1.0 ? AppTheme.dangerRed : AppTheme.cyanAccent,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                LinearProgressIndicator(
+                  value: dailyProgress,
+                  minHeight: 8,
+                  borderRadius: BorderRadius.circular(8),
+                  color: dailyProgress >= 1.0
+                      ? AppTheme.dangerRed
+                      : (dailyProgress >= 0.75 ? AppTheme.warningAmber : AppTheme.cyanAccent),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [2, 5, 10, 15, 20].map((preset) {
+                    return ActionChip(
+                      label: Text('$preset GB'),
+                      onPressed: () => setState(() => _dailyLimitGbCtrl.text = '$preset'),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _dailyLimitGbCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    labelText: ar ? 'الحد اليومي (جيجابايت)' : 'Daily Limit (GB)',
+                    prefixIcon: const Icon(Icons.speed_rounded),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: _dailyLimitAction,
+                  decoration: InputDecoration(
+                    labelText: ar ? 'الإجراء عند الوصول للحد' : 'Action When Cap Reached',
+                    prefixIcon: const Icon(Icons.bolt_rounded),
+                  ),
+                  items: [
+                    DropdownMenuItem(
+                      value: 'alert_only',
+                      child: Text(ar ? 'تنبيه فقط في التطبيق' : 'Alert Only'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'throttle_all',
+                      child: Text(ar ? 'تقليل سرعة كل الأجهزة (ما عدا جهازك)' : 'Throttle All Devices'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'throttle_selected',
+                      child: Text(ar ? 'تقليل سرعة أجهزة محددة' : 'Throttle Selected Devices'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'block_selected',
+                      child: Text(ar ? 'حظر أجهزة محددة (MAC Filter)' : 'Block Selected Devices'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'switch_3g',
+                      child: Text(ar ? 'تحويل الشبكة إلى 3G لتوفير الباقة' : 'Switch Network to 3G'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'pause_data',
+                      child: Text(ar ? 'إيقاف بيانات الشريحة 4G مؤقتاً' : 'Pause Mobile Data'),
+                    ),
+                  ],
+                  onChanged: (v) => setState(() => _dailyLimitAction = v ?? 'alert_only'),
+                ),
+                if (isThrottleAction) ...[
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '${ar ? "السرعة المحددة:" : "Speed Cap:"} ${_dailyThrottleMbps.toStringAsFixed(1)} Mbps',
+                          style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                        ),
+                      ),
+                      CapabilityBadge(
+                        support: ctrl.capabilities.perDeviceSpeedLimit,
+                        isArabic: ar,
+                      ),
+                    ],
+                  ),
+                  Slider(
+                    value: _dailyThrottleMbps.clamp(0.5, 20.0),
+                    min: 0.5,
+                    max: 20.0,
+                    divisions: 39,
+                    label: '${_dailyThrottleMbps.toStringAsFixed(1)} Mbps',
+                    onChanged: (v) => setState(() => _dailyThrottleMbps = v),
+                  ),
+                  Wrap(
+                    spacing: 6,
+                    children: [1.0, 2.0, 3.0, 5.0, 10.0].map((m) {
+                      return ChoiceChip(
+                        label: Text('${m.toStringAsFixed(0)} Mbps'),
+                        selected: (_dailyThrottleMbps - m).abs() < 0.05,
+                        onSelected: (_) => setState(() => _dailyThrottleMbps = m),
+                      );
+                    }).toList(),
+                  ),
+                  if (ctrl.capabilities.perDeviceSpeedLimit == FeatureSupport.unsupported)
+                    Container(
+                      margin: const EdgeInsets.only(top: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: AppTheme.warningAmber.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        ar
+                            ? 'ملاحظة: تقليل السرعة الحقيقي يتطلب تفعيل جسر Telnet (Linux tc) من قسم الأدوات. يمكنك أيضاً اختيار "حظر أجهزة محددة" أو "التحويل إلى 3G" أو "إيقاف البيانات" لأنها تعمل مباشرة عبر HTTP.'
+                            : 'Note: Genuine speed throttling requires Telnet Bridge (Linux tc) in Tools. Native HTTP actions (Block selected, Switch 3G, Pause Data) work directly without Telnet.',
+                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                ],
+                if (isSelectedAction) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    ar ? 'اختر الأجهزة المستهدفة:' : 'Select target devices:',
+                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
+                  ),
+                  const SizedBox(height: 6),
+                  if (ctrl.devices.isEmpty)
+                    Text(
+                      ar ? 'لا توجد أجهزة محمّلة بعد.' : 'No devices loaded yet.',
+                      style: const TextStyle(fontSize: 12, color: Colors.grey),
+                    )
+                  else
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: ctrl.devices.map((d) {
+                        final selected = _dailyTargetMacs.contains(d.normalizedMac);
+                        return FilterChip(
+                          label: Text(d.isAdminDevice ? '${d.displayName} (أنت)' : d.displayName),
+                          selected: selected,
+                          onSelected: (v) {
+                            setState(() {
+                              if (v) {
+                                _dailyTargetMacs.add(d.normalizedMac);
+                              } else {
+                                _dailyTargetMacs.remove(d.normalizedMac);
+                              }
+                            });
+                          },
+                        );
+                      }).toList(),
+                    ),
+                ],
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: _savingDaily ? null : _saveDailyLimit,
+                        icon: const Icon(Icons.save_rounded, size: 18),
+                        label: Text(ar ? 'حفظ القاعدة' : 'Save Rule'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: FilledButton.tonalIcon(
+                        onPressed: _runningDailyAction ? null : _runDailyActionNow,
+                        icon: _runningDailyAction
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.play_arrow_rounded, size: 18),
+                        label: Text(ar ? 'تنفيذ الإجراء الآن' : 'Run Now'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 18),
+
+          // Day-by-Day Detailed Usage & Multi-Day / Start-Date Calculator
+          SectionHeader(
+            title: ar ? 'حاسبة الاستهلاك التفصيلية يوم بيوم' : 'Day-by-Day Usage Calculator',
+          ),
+          AppCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SegmentedButton<int>(
+                  segments: [
+                    ButtonSegment(
+                      value: 0,
+                      icon: const Icon(Icons.checklist_rounded, size: 16),
+                      label: Text(ar ? 'تحديد عدة أيام' : 'Multi-Day'),
+                    ),
+                    ButtonSegment(
+                      value: 1,
+                      icon: const Icon(Icons.date_range_rounded, size: 16),
+                      label: Text(ar ? 'من تاريخ بداية' : 'Date Range'),
+                    ),
+                  ],
+                  selected: {_calcMode},
+                  onSelectionChanged: (sel) => setState(() => _calcMode = sel.first),
+                ),
+                const SizedBox(height: 12),
+                if (_calcMode == 0) ...[
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      ActionChip(
+                        label: Text(ar ? 'الكل' : 'All'),
+                        onPressed: () => setState(() {
+                          _selectedDayKeys
+                            ..clear()
+                            ..addAll(mergedDays.keys);
+                        }),
+                      ),
+                      ActionChip(
+                        label: Text(ar ? 'آخر 7 أيام' : 'Last 7d'),
+                        onPressed: () => setState(() {
+                          _selectedDayKeys
+                            ..clear()
+                            ..addAll(dailyDesc.take(7).map((e) => e.key));
+                        }),
+                      ),
+                      ActionChip(
+                        label: Text(ar ? 'مسح' : 'Clear'),
+                        onPressed: () => setState(_selectedDayKeys.clear),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AppTheme.vodafoneCrimson.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: AppTheme.vodafoneCrimson.withValues(alpha: 0.35)),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: _StatTile(
+                            title: ar ? 'إجمالي المحدد' : 'Selected Total',
+                            value: Formatters.formatGb(selectedSumGb),
+                            color: AppTheme.vodafoneCrimson,
+                          ),
+                        ),
+                        Expanded(
+                          child: _StatTile(
+                            title: ar ? 'عدد الأيام' : 'Days',
+                            value: '$selectedCount',
+                          ),
+                        ),
+                        Expanded(
+                          child: _StatTile(
+                            title: ar ? 'المتوسط اليومي' : 'Daily Avg',
+                            value: Formatters.formatGb(selectedAvgGb),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  for (final entry in dailyDesc)
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      value: _selectedDayKeys.contains(entry.key),
+                      title: Text(
+                        entry.key == todayKey
+                            ? '${_formatDayLabel(entry.key)} • ${ar ? "اليوم" : "Today"}'
+                            : _formatDayLabel(entry.key),
+                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                      ),
+                      secondary: Text(
+                        Formatters.formatGb(entry.value),
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w900,
+                          color: AppTheme.cyanAccent,
+                        ),
+                      ),
+                      onChanged: (v) {
+                        setState(() {
+                          if (v == true) {
+                            _selectedDayKeys.add(entry.key);
+                          } else {
+                            _selectedDayKeys.remove(entry.key);
+                          }
+                        });
+                      },
+                    ),
+                ] else ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () => _pickCalcDate(isStart: true),
+                          icon: const Icon(Icons.event_rounded, size: 16),
+                          label: Text(
+                            '${ar ? "من:" : "From:"} ${DateFormat('yyyy/MM/dd').format(_rangeStart)}',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () => _pickCalcDate(isStart: false),
+                          icon: const Icon(Icons.event_available_rounded, size: 16),
+                          label: Text(
+                            '${ar ? "إلى:" : "To:"} ${DateFormat('yyyy/MM/dd').format(_rangeEnd)}',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: TextButton.icon(
+                      onPressed: () => setState(() => _rangeEnd = DateTime.now()),
+                      icon: const Icon(Icons.today_rounded, size: 16),
+                      label: Text(ar ? 'حتى اليوم' : 'Up to Today'),
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AppTheme.infoBlue.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: AppTheme.infoBlue.withValues(alpha: 0.4)),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: _StatTile(
+                            title: ar ? 'إجمالي الفترة' : 'Range Total',
+                            value: Formatters.formatGb(rangeSumGb),
+                            color: AppTheme.infoBlue,
+                          ),
+                        ),
+                        Expanded(
+                          child: _StatTile(
+                            title: ar ? 'عدد الأيام' : 'Days Span',
+                            value: '$rangeDaysSpan',
+                          ),
+                        ),
+                        Expanded(
+                          child: _StatTile(
+                            title: ar ? 'متوسط اليوم' : 'Daily Avg',
+                            value: Formatters.formatGb(rangeAvgGb),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  if (rangeEntries.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      child: Text(
+                        ar
+                            ? 'لا توجد قراءات مسجّلة داخل هذه الفترة بعد. يتم تسجيل الاستهلاك الحقيقي تلقائياً من عداد الراوتر.'
+                            : 'No recorded readings in this range yet. Real WAN usage is recorded automatically.',
+                        style: const TextStyle(fontSize: 12, color: Colors.grey),
+                      ),
+                    )
+                  else
+                    for (final entry in rangeEntries.reversed)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          _formatDayLabel(entry.key),
+                          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                        ),
+                        trailing: Text(
+                          Formatters.formatGb(entry.value),
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w900,
+                            color: AppTheme.cyanAccent,
+                          ),
+                        ),
+                      ),
+                ],
+                const SizedBox(height: 6),
+                Text(
+                  ar
+                      ? 'يُحسب الاستهلاك اليومي من الفارق الحقيقي لعداد WAN في الراوتر ويُحفظ محلياً في جهازك.'
+                      : 'Daily usage is computed from real router WAN byte deltas and persisted locally.',
+                  style: const TextStyle(fontSize: 11, color: Colors.grey),
                 ),
               ],
             ),
@@ -356,13 +928,17 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
 
           const SizedBox(height: 18),
 
-          // Daily usage bar chart
-          if (recent7.isNotEmpty) ...[
-            SectionHeader(title: ar ? 'الاستهلاك اليومي (آخر 7 أيام)' : 'Daily Usage (Last 7 Days)'),
+          // Daily usage bar chart (up to 14 days)
+          if (recent14.isNotEmpty) ...[
+            SectionHeader(
+              title: ar
+                  ? 'رسم بياني للاستهلاك (آخر ${recent14.length} أيام)'
+                  : 'Daily Usage Chart (Last ${recent14.length} Days)',
+            ),
             AppCard(
               padding: const EdgeInsets.fromLTRB(12, 18, 12, 10),
               child: SizedBox(
-                height: 170,
+                height: 180,
                 child: BarChart(
                   BarChartData(
                     borderData: FlBorderData(show: false),
@@ -373,9 +949,9 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                       leftTitles: AxisTitles(
                         sideTitles: SideTitles(
                           showTitles: true,
-                          reservedSize: 32,
+                          reservedSize: 34,
                           getTitlesWidget: (v, _) => Text(
-                            '${v.toInt()}G',
+                            '${v.toStringAsFixed(0)}G',
                             style: const TextStyle(fontSize: 10, color: Colors.grey),
                           ),
                         ),
@@ -385,13 +961,16 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                           showTitles: true,
                           getTitlesWidget: (v, _) {
                             final idx = v.toInt();
-                            if (idx < 0 || idx >= recent7.length) return const SizedBox();
-                            final parts = recent7[idx].key.split('-');
+                            if (idx < 0 || idx >= recent14.length) return const SizedBox();
+                            if (recent14.length > 8 && idx % 2 != 0 && idx != recent14.length - 1) {
+                              return const SizedBox();
+                            }
+                            final parts = recent14[idx].key.split('-');
                             return Padding(
                               padding: const EdgeInsets.only(top: 6),
                               child: Text(
-                                parts.length == 3 ? '${parts[2]}/${parts[1]}' : recent7[idx].key,
-                                style: const TextStyle(fontSize: 10, color: Colors.grey),
+                                parts.length == 3 ? '${parts[2]}/${parts[1]}' : recent14[idx].key,
+                                style: const TextStyle(fontSize: 9.5, color: Colors.grey),
                               ),
                             );
                           },
@@ -399,15 +978,17 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                       ),
                     ),
                     barGroups: [
-                      for (var i = 0; i < recent7.length; i++)
+                      for (var i = 0; i < recent14.length; i++)
                         BarChartGroupData(
                           x: i,
                           barRods: [
                             BarChartRodData(
-                              toY: recent7[i].value,
-                              color: AppTheme.vodafoneCrimson,
-                              width: 18,
-                              borderRadius: BorderRadius.circular(6),
+                              toY: recent14[i].value,
+                              color: (_dailyLimitEnabled && recent14[i].value >= dailyCapVal)
+                                  ? AppTheme.dangerRed
+                                  : AppTheme.vodafoneCrimson,
+                              width: recent14.length > 8 ? 10 : 18,
+                              borderRadius: BorderRadius.circular(5),
                             ),
                           ],
                         ),
@@ -424,7 +1005,7 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
             children: [
               Expanded(
                 child: Text(
-                  ar ? 'استهلاك كل مستخدم من الباقة' : 'Per-Device Data Usage',
+                  ar ? 'استهلاك كل جهاز من الباقة' : 'Per-Device Data Usage',
                   style: Theme.of(context).textTheme.titleMedium?.copyWith(
                         fontWeight: FontWeight.w800,
                       ),
@@ -439,11 +1020,16 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
           const SizedBox(height: 10),
           if (devicesWithUsage.isEmpty)
             AppCard(
-              child: Text(
-                ar
-                    ? 'سوفتوير هذا الراوتر يوفّر العداد الإجمالي للباقة فقط حالياً. لتفعيل عداد كل مستخدم بدقة، فعّل Telnet (iptables accounting) في إعدادات الراوتر.'
-                    : 'This firmware currently exposes total WAN usage only. Enable Telnet accounting in profile settings for per-client counters.',
-                style: const TextStyle(fontSize: 13, color: Colors.grey),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    ar
+                        ? 'سوفتوير هذا الراوتر (D2-220G1) لا يُرسل استهلاك كل جهاز منفرداً عبر واجهة الويب HTTP — يعرض إجمالي الباقة فقط. لحساب الاستهلاك الحقيقي لكل جهاز بدون أي تأثير على السرعة، فعّل جسر Telnet (سلسلة iptables RP_ACCT غير الحاجبة) من: الأدوات ← جسر Telnet.'
+                        : 'This firmware (D2-220G1) only exposes total WAN traffic over HTTP, not per-device byte counters. To measure genuine per-device usage non-destructively, enable the Telnet Bridge (iptables RP_ACCT accounting) under Tools → Telnet Bridge.',
+                    style: const TextStyle(fontSize: 12.5, color: Colors.grey),
+                  ),
+                ],
               ),
             )
           else
@@ -472,17 +1058,21 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
 class _StatTile extends StatelessWidget {
   final String title;
   final String value;
+  final Color? color;
 
-  const _StatTile({required this.title, required this.value});
+  const _StatTile({required this.title, required this.value, this.color});
 
   @override
   Widget build(BuildContext context) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(title, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+        Text(title, style: const TextStyle(fontSize: 10.5, color: Colors.grey)),
         const SizedBox(height: 2),
-        Text(value, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+        Text(
+          value,
+          style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13.5, color: color),
+        ),
       ],
     );
   }

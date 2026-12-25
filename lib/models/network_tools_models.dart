@@ -294,3 +294,32 @@ class EndpointLogEntry {
         'snippet': snippet,
       };
 }
+
+enum MacFilterMode { disabled, blacklist, whitelist }
+
+class MacFilterState {
+  final MacFilterMode mode;
+  final List<String> macs;
+  final String rawModeValue;
+  final String source; // 'firewall', 'wifi', 'none'
+
+  const MacFilterState({
+    this.mode = MacFilterMode.disabled,
+    this.macs = const [],
+    this.rawModeValue = '',
+    this.source = 'none',
+  });
+
+  MacFilterState copyWith({
+    MacFilterMode? mode,
+    List<String>? macs,
+    String? rawModeValue,
+    String? source,
+  }) =>
+      MacFilterState(
+        mode: mode ?? this.mode,
+        macs: macs ?? this.macs,
+        rawModeValue: rawModeValue ?? this.rawModeValue,
+        source: source ?? this.source,
+      );
+}

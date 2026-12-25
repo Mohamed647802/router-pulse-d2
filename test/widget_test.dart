@@ -13,13 +13,17 @@ import 'package:router_pulse/core/storage/local_storage_service.dart';
 import 'package:router_pulse/core/utils/oui_vendor_lookup.dart';
 import 'package:router_pulse/drivers/demo_router_driver.dart';
 import 'package:router_pulse/drivers/greenpacket_d2_driver.dart';
+import 'package:router_pulse/drivers/telnet_router_helper.dart';
+import 'package:router_pulse/models/network_tools_models.dart';
 import 'package:router_pulse/models/quota_config.dart';
 import 'package:router_pulse/models/router_profile.dart';
 import 'package:router_pulse/models/wifi_config.dart';
 import 'package:router_pulse/providers/app_controller.dart';
 import 'package:router_pulse/services/network_discovery_service.dart';
 import 'package:router_pulse/services/security_audit_service.dart';
+import 'package:router_pulse/ui/screens/quota_manager_screen.dart';
 import 'package:router_pulse/ui/screens/wifi_screen.dart';
+import 'package:router_pulse/ui/widgets/wifi_qr_dialog.dart';
 
 class _TestNetworkDiscovery extends NetworkDiscoveryService {
   @override
@@ -60,6 +64,19 @@ class _TestStorage extends LocalStorageService {
 
   @override
   Future<String?> getAppPin() async => _secrets['pin'];
+
+  @override
+  Future<void> saveWifiQrPassword(
+    String profileId,
+    String key,
+    String password,
+  ) async {
+    _secrets['wifi_qr_${profileId}_$key'] = password;
+  }
+
+  @override
+  Future<String?> getWifiQrPassword(String profileId, String key) async =>
+      _secrets['wifi_qr_${profileId}_$key'];
 }
 
 class _MockAdapter implements HttpClientAdapter {
@@ -772,6 +789,410 @@ void main() {
       expect(controller.isTelnetBridgeActive, isTrue);
 
       await controller.disconnect();
+    });
+  });
+
+  group('v2.0.0 stability, quota, MAC filter, Wi-Fi QR, and Telnet accounting', () {
+    test('QuotaConfig multi-day sum, range sum, todayUsageGb, and daily limit check', () {
+      final today = DateTime(2026, 12, 25);
+      final q = QuotaConfig(
+        totalPackageGb: 300,
+        cycleStartDate: DateTime(2026, 12, 1),
+        dailyUsageGb: const {
+          '2026-12-20': 2.5,
+          '2026-12-22': 4.0,
+          '2026-12-24': 3.5,
+          '2026-12-25': 6.0,
+        },
+        dailyLimitEnabled: true,
+        dailyLimitGb: 5.0,
+      );
+
+      expect(q.todayUsageGb(today), closeTo(6.0, 0.001));
+      expect(q.isDailyLimitReached(today), isTrue);
+      expect(q.sumSelectedDaysGb(['2026-12-20', '2026-12-24']), closeTo(6.0, 0.001));
+      expect(
+        q.entriesInRange(DateTime(2026, 12, 21), DateTime(2026, 12, 24)).length,
+        2,
+      );
+      expect(
+        q.sumRangeGb(DateTime(2026, 12, 22), DateTime(2026, 12, 25)),
+        closeTo(13.5, 0.001),
+      );
+    });
+
+    test('WifiConfig.qrPayload formats WPA, nopass, hidden, and escapes special chars', () {
+      const cfg = WifiConfig(
+        ssid24: 'Home;WiFi:1',
+        password24: r'P@ss\word,1"',
+        hidden24: false,
+      );
+      expect(
+        cfg.qrPayload(),
+        r'WIFI:T:WPA;S:Home\;WiFi\:1;P:P@ss\\word\,1\";;',
+      );
+
+      const openCfg = WifiConfig(ssid24: 'GuestNet', password24: '');
+      final openPayload = openCfg.qrPayload();
+      expect(openPayload, 'WIFI:T:nopass;S:GuestNet;;');
+      expect(openPayload, isNot(contains('P:;')));
+      expect(openPayload, isNot(contains('H:false;')));
+
+      const hiddenCfg = WifiConfig(
+        ssid24: 'HiddenNet',
+        password24: 'secret123',
+        hidden24: true,
+      );
+      expect(hiddenCfg.qrPayload(), 'WIFI:T:WPA;S:HiddenNet;P:secret123;H:true;;');
+    });
+
+    test('TelnetRouterHelper builds non-destructive RP_ACCT command and parses iptables output', () {
+      final cmd = TelnetRouterHelper.buildPerIpAccountingCommand(['192.168.0.101', '192.168.0.102']);
+      expect(cmd, contains('iptables -N RP_ACCT'));
+      expect(cmd, contains('-j RETURN'));
+      expect(cmd, isNot(contains('-j DROP')));
+      expect(cmd, contains('RP_OK'));
+
+      const sample = '''
+Chain RP_ACCT (1 references)
+ pkts bytes target     prot opt in     out     source               destination
+  120  1048576 RETURN  all  --  *      *       0.0.0.0/0            192.168.0.101
+   45   262144 RETURN  all  --  *      *       192.168.0.101        0.0.0.0/0
+  200  2097152 RETURN  all  --  *      *       0.0.0.0/0            192.168.0.102
+''';
+      final parsed = TelnetRouterHelper.parseIptablesAccounting(
+        sample,
+        {'192.168.0.101', '192.168.0.102'},
+      );
+      expect(parsed['192.168.0.101']!.rx, 1048576);
+      expect(parsed['192.168.0.101']!.tx, 262144);
+      expect(parsed['192.168.0.102']!.rx, 2097152);
+      expect(parsed['192.168.0.102']!.tx, 0);
+    });
+
+    test('GreenpacketD2Driver preserves sticky caches on transient empty responses', () async {
+      bool failAll = false;
+      final adapter = _MockAdapter((opts) async {
+        if (failAll) {
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        switch (opts.uri.path) {
+          case '/web/v1/setting/deviceinfo':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {'ProductModel': 'D2-220G1', 'IpAddress': '192.168.0.1'},
+            });
+          case '/web/v1/dashboard/waninfo':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {'IpAddress': '197.52.88.10', 'ConnectionUptimeSec': 3600},
+            });
+          case '/web/v1/setting/network/wan/gettraffic':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'MonthlyRecvDataUsage': '20GB',
+                'MonthlyTreanDataUsage': '5GB',
+              },
+            });
+          case '/web/v1/dashboard/internetinfo':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {'Status': 'Connected', 'RSRP': '-82', 'SINR': '18'},
+            });
+          case '/web/v1/setting/host/hostsinfo':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'OnlineItems': [
+                  {
+                    'MacAddress': 'BC:3D:85:14:9A:01',
+                    'IpAddress': '192.168.0.101',
+                    'HostName': 'MyPhone',
+                  },
+                ],
+                'OfflineItems': [],
+              },
+            });
+          default:
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+      });
+
+      final dio = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapter;
+      final drv = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'cache_t1',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio,
+      );
+      drv.adoptAuthenticatedSession(baseUrl: 'https://192.168.0.1', authToken: 'tok');
+
+      final st1 = await drv.fetchStatus();
+      final sig1 = await drv.fetchLteSignal();
+      final devs1 = await drv.fetchConnectedDevices();
+      expect(st1.wanIp, '197.52.88.10');
+      expect(sig1.rsrp, -82);
+      expect(devs1.length, 1);
+
+      failAll = true;
+      final st2 = await drv.fetchStatus(lightweight: true);
+      final sig2 = await drv.fetchLteSignal();
+      final devs2 = await drv.fetchConnectedDevices();
+      expect(st2.wanIp, '197.52.88.10');
+      expect(st2.totalWanBytes, st1.totalWanBytes);
+      expect(sig2.rsrp, -82);
+      expect(devs2.length, 1);
+      expect(devs2.first.hostname, 'MyPhone');
+    });
+
+    test('GreenpacketD2Driver applyMacFilter updates list BEFORE mode and syncs Wi-Fi filter', () async {
+      final postOrder = <String>[];
+      String fwMode = 'Disable';
+      List<dynamic> fwItems = [];
+      List<dynamic> wifiSettings = [
+        {'Band': '2.4G', 'FilterMode': 'Disable', 'MacList': <String>[]},
+      ];
+
+      final adapter = _MockAdapter((opts) async {
+        if (opts.uri.path == '/web/v1/setting/firewall/macblackwhilefilter') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Items': fwItems}});
+          }
+          postOrder.add('fw_list');
+          final body = opts.data as Map;
+          fwItems = List<dynamic>.from(body['Items'] as List);
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        if (opts.uri.path == '/web/v1/setting/firewall/macblackwhileconfig') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'FwMacFilterMode': fwMode}});
+          }
+          postOrder.add('fw_mode');
+          final body = opts.data as Map;
+          fwMode = body['FwMacFilterMode'].toString();
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        if (opts.uri.path == '/web/v1/setting/wifi/macfilterconfig') {
+          if (opts.method == 'GET') {
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Settings': wifiSettings}});
+          }
+          postOrder.add('wifi_filter');
+          final body = opts.data as Map;
+          wifiSettings = List<dynamic>.from(body['Settings'] as List);
+          return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+        return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+      });
+
+      final dio = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapter;
+      final drv = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'mf_t1',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio,
+      );
+      drv.adoptAuthenticatedSession(baseUrl: 'https://192.168.0.1', authToken: 'tok');
+
+      final wlRes = await drv.applyMacFilter(
+        mode: MacFilterMode.whitelist,
+        macs: ['BC:3D:85:14:9A:01'],
+        macLabels: {'BC:3D:85:14:9A:01': 'AdminPhone'},
+      );
+      expect(wlRes.success, isTrue);
+      expect(postOrder, ['fw_list', 'fw_mode', 'wifi_filter']);
+
+      final state = await drv.fetchMacFilterState();
+      expect(state.mode, MacFilterMode.whitelist);
+      expect(state.macs, ['BC:3D:85:14:9A:01']);
+      expect(fwMode, 'WhiteList');
+
+      postOrder.clear();
+      final blRes = await drv.applyMacFilter(
+        mode: MacFilterMode.blacklist,
+        macs: ['AA:BB:CC:DD:EE:FF'],
+      );
+      expect(blRes.success, isTrue);
+      expect(postOrder, ['fw_list', 'fw_mode', 'wifi_filter']);
+      final state2 = await drv.fetchMacFilterState();
+      expect(state2.mode, MacFilterMode.blacklist);
+      expect(state2.macs, ['AA:BB:CC:DD:EE:FF']);
+    });
+
+    test('GreenpacketD2Driver fetchWifiConfig extracts real SSID, ignores masked passwords, never fakes default', () async {
+      final adapter = _MockAdapter((opts) async {
+        switch (opts.uri.path) {
+          case '/web/v1/setting/wifi/wlanapsetting':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'Settings': [
+                  {'Band': '2.4G', 'WifiSsid': 'RealHomeNet', 'Password': '********'},
+                ],
+              },
+            });
+          case '/web/v1/setting/wifi/wlanapsecurity':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'Items': [
+                  {'Band': '2.4G', 'AuthMode': 'WPA2-PSK', 'KeyPassphrase': '******'},
+                ],
+              },
+            });
+          default:
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+      });
+
+      final dio = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapter;
+      final drv = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'wifi_t1',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio,
+      );
+      drv.adoptAuthenticatedSession(baseUrl: 'https://192.168.0.1', authToken: 'tok');
+
+      final cfg = await drv.fetchWifiConfig();
+      expect(cfg.ssid24, 'RealHomeNet');
+      expect(cfg.ssid24, isNot('Vodafone_Home_4G'));
+      expect(cfg.password24, isEmpty);
+    });
+
+    test('AppController tracks real byte deltas, triggers daily cap banner, and guards admin self-block', () async {
+      SharedPreferences.setMockInitialValues({});
+      final controller = AppController(
+        storage: _TestStorage(),
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+      await controller.launchDemoMode();
+
+      await controller.updateQuotaConfig(
+        controller.quotaConfig.copyWith(
+          dailyLimitEnabled: true,
+          dailyLimitGb: 0.001,
+          dailyLimitAction: 'alert_only',
+          lastDailyActionTriggeredDate: '',
+          lastTrackedWanBytes: 1,
+          lastTrackedDate: QuotaConfig.dateKey(DateTime.now()),
+        ),
+      );
+      await controller.refreshLiveMetrics();
+      expect(controller.dailyLimitAlertBanner, isNotNull);
+
+      final adminDev = controller.devices.firstWhere((d) => d.isAdminDevice);
+      final refused = await controller.blockDevice(adminDev);
+      expect(refused.success, isFalse);
+
+      final allowed = await controller.blockDevice(adminDev, allowAdminSelfBlock: true);
+      expect(allowed.success, isTrue);
+
+      await controller.disconnect();
+    });
+
+    testWidgets('showWifiQrDialog works when wifiConfig is null and uses detected SSID', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final controller = AppController(
+        storage: _TestStorage(),
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+      expect(controller.wifiConfig, isNull);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<AppController>.value(
+          value: controller,
+          child: MaterialApp(
+            locale: const Locale('ar'),
+            supportedLocales: const [Locale('ar'), Locale('en')],
+            localizationsDelegates: const [
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () => showWifiQrDialog(ctx, controller),
+                    child: const Text('Open QR'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open QR'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Vodafone_Home_4G'), findsOneWidget);
+      await tester.tap(find.text('إغلاق'));
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('QuotaManagerScreen renders daily cap card and multi-day calculator', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final controller = AppController(
+        storage: _TestStorage(),
+        discovery: _TestNetworkDiscovery(),
+      );
+      await controller.init();
+      await tester.runAsync(() => controller.launchDemoMode());
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<AppController>.value(
+          value: controller,
+          child: const MaterialApp(
+            locale: Locale('ar'),
+            supportedLocales: [Locale('ar'), Locale('en')],
+            localizationsDelegates: [
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+            home: QuotaManagerScreen(),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+
+      expect(find.text('الحد اليومي والإجراء التلقائي'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('حاسبة الاستهلاك التفصيلية يوم بيوم'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text('حاسبة الاستهلاك التفصيلية يوم بيوم'), findsOneWidget);
+      expect(find.text('تحديد عدة أيام'), findsOneWidget);
+      expect(find.text('من تاريخ بداية'), findsOneWidget);
+
+      await tester.runAsync(() => controller.disconnect());
+      await tester.pump();
     });
   });
 }

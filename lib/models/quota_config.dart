@@ -9,6 +9,16 @@ class QuotaConfig {
   final bool alert95;
   final Map<String, double> dailyUsageGb; // key: 'YYYY-MM-DD'
 
+  // Real daily byte-delta tracking & daily cap auto-actions
+  final int lastTrackedWanBytes;
+  final String lastTrackedDate;
+  final bool dailyLimitEnabled;
+  final double dailyLimitGb;
+  final String dailyLimitAction; // alert_only | throttle_all | throttle_selected | block_selected | switch_3g | pause_data
+  final double dailyThrottleMbps;
+  final List<String> dailyActionTargetMacs;
+  final String lastDailyActionTriggeredDate;
+
   const QuotaConfig({
     this.totalPackageGb = 300.0,
     required this.cycleStartDate,
@@ -19,6 +29,14 @@ class QuotaConfig {
     this.alert80 = true,
     this.alert95 = true,
     this.dailyUsageGb = const {},
+    this.lastTrackedWanBytes = 0,
+    this.lastTrackedDate = '',
+    this.dailyLimitEnabled = false,
+    this.dailyLimitGb = 5.0,
+    this.dailyLimitAction = 'alert_only',
+    this.dailyThrottleMbps = 2.0,
+    this.dailyActionTargetMacs = const [],
+    this.lastDailyActionTriggeredDate = '',
   });
 
   factory QuotaConfig.defaults() {
@@ -30,6 +48,45 @@ class QuotaConfig {
       cycleLengthDays: 30,
       manualOffsetGb: 0.0,
     );
+  }
+
+  static String dateKey(DateTime d) =>
+      '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  double todayUsageGb(DateTime now) => dailyUsageGb[dateKey(now)] ?? 0.0;
+
+  bool isDailyLimitReached(DateTime now) =>
+      dailyLimitEnabled && dailyLimitGb > 0 && todayUsageGb(now) >= dailyLimitGb;
+
+  double sumSelectedDaysGb(Iterable<String> keys) {
+    var total = 0.0;
+    for (final k in keys) {
+      total += dailyUsageGb[k] ?? 0.0;
+    }
+    return total;
+  }
+
+  List<MapEntry<String, double>> entriesInRange(
+    DateTime startDate,
+    DateTime endDate,
+  ) {
+    final s = dateKey(startDate);
+    final e = dateKey(endDate);
+    final lo = s.compareTo(e) <= 0 ? s : e;
+    final hi = s.compareTo(e) <= 0 ? e : s;
+    final filtered = dailyUsageGb.entries
+        .where((en) => en.key.compareTo(lo) >= 0 && en.key.compareTo(hi) <= 0)
+        .toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+    return filtered;
+  }
+
+  double sumRangeGb(DateTime startDate, DateTime endDate) {
+    var total = 0.0;
+    for (final en in entriesInRange(startDate, endDate)) {
+      total += en.value;
+    }
+    return total;
   }
 
   /// Compute active billing cycle start & end automatically based on user's chosen start date.
@@ -115,6 +172,14 @@ class QuotaConfig {
     bool? alert80,
     bool? alert95,
     Map<String, double>? dailyUsageGb,
+    int? lastTrackedWanBytes,
+    String? lastTrackedDate,
+    bool? dailyLimitEnabled,
+    double? dailyLimitGb,
+    String? dailyLimitAction,
+    double? dailyThrottleMbps,
+    List<String>? dailyActionTargetMacs,
+    String? lastDailyActionTriggeredDate,
   }) {
     return QuotaConfig(
       totalPackageGb: totalPackageGb ?? this.totalPackageGb,
@@ -126,6 +191,15 @@ class QuotaConfig {
       alert80: alert80 ?? this.alert80,
       alert95: alert95 ?? this.alert95,
       dailyUsageGb: dailyUsageGb ?? this.dailyUsageGb,
+      lastTrackedWanBytes: lastTrackedWanBytes ?? this.lastTrackedWanBytes,
+      lastTrackedDate: lastTrackedDate ?? this.lastTrackedDate,
+      dailyLimitEnabled: dailyLimitEnabled ?? this.dailyLimitEnabled,
+      dailyLimitGb: dailyLimitGb ?? this.dailyLimitGb,
+      dailyLimitAction: dailyLimitAction ?? this.dailyLimitAction,
+      dailyThrottleMbps: dailyThrottleMbps ?? this.dailyThrottleMbps,
+      dailyActionTargetMacs: dailyActionTargetMacs ?? this.dailyActionTargetMacs,
+      lastDailyActionTriggeredDate:
+          lastDailyActionTriggeredDate ?? this.lastDailyActionTriggeredDate,
     );
   }
 
@@ -139,6 +213,14 @@ class QuotaConfig {
         'alert80': alert80,
         'alert95': alert95,
         'dailyUsageGb': dailyUsageGb,
+        'lastTrackedWanBytes': lastTrackedWanBytes,
+        'lastTrackedDate': lastTrackedDate,
+        'dailyLimitEnabled': dailyLimitEnabled,
+        'dailyLimitGb': dailyLimitGb,
+        'dailyLimitAction': dailyLimitAction,
+        'dailyThrottleMbps': dailyThrottleMbps,
+        'dailyActionTargetMacs': dailyActionTargetMacs,
+        'lastDailyActionTriggeredDate': lastDailyActionTriggeredDate,
       };
 
   factory QuotaConfig.fromJson(Map<String, dynamic> json) => QuotaConfig(
@@ -154,5 +236,17 @@ class QuotaConfig {
         alert95: json['alert95'] as bool? ?? true,
         dailyUsageGb: (json['dailyUsageGb'] as Map<String, dynamic>? ?? {})
             .map((k, v) => MapEntry(k, (v as num).toDouble())),
+        lastTrackedWanBytes: json['lastTrackedWanBytes'] as int? ?? 0,
+        lastTrackedDate: json['lastTrackedDate'] as String? ?? '',
+        dailyLimitEnabled: json['dailyLimitEnabled'] as bool? ?? false,
+        dailyLimitGb: (json['dailyLimitGb'] as num?)?.toDouble() ?? 5.0,
+        dailyLimitAction: json['dailyLimitAction'] as String? ?? 'alert_only',
+        dailyThrottleMbps: (json['dailyThrottleMbps'] as num?)?.toDouble() ?? 2.0,
+        dailyActionTargetMacs:
+            (json['dailyActionTargetMacs'] as List<dynamic>? ?? const [])
+                .map((e) => e.toString())
+                .toList(),
+        lastDailyActionTriggeredDate:
+            json['lastDailyActionTriggeredDate'] as String? ?? '',
       );
 }

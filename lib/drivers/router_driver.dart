@@ -54,10 +54,17 @@ abstract class RouterDriver {
   Future<void> logout();
   Future<bool> keepSessionAlive();
 
-  Future<RouterStatus> fetchStatus();
+  Future<RouterStatus> fetchStatus({bool lightweight = false});
   Future<LteSignalInfo> fetchLteSignal();
   Future<List<ConnectedDevice>> fetchConnectedDevices();
   Future<List<String>> fetchBlockedMacs();
+  Future<MacFilterState> fetchMacFilterState() async => const MacFilterState();
+  Future<DriverActionResult> applyMacFilter({
+    required MacFilterMode mode,
+    required List<String> macs,
+    Map<String, String> macLabels = const {},
+  }) async =>
+      DriverActionResult.fail('غير مدعوم على هذا الموديل', 'Not supported on this model');
 
   Future<DriverActionResult> blockDevice(String mac, {String? deviceName});
   Future<DriverActionResult> unblockDevice(String mac);

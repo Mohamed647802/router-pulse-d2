@@ -50,9 +50,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete v1.4.0 --yes || true
-          git tag -f v1.4.0
-          git push -f origin v1.4.0
-          gh release create v1.4.0 RouterPulse-D2.apk \
-            --title "RouterPulse D2 v1.4.0 (Vodafone D2-220G1)" \
-            --notes "إصدار v1.4.0: إضافة مفتاح مباشر لتفعيل خدمة Telnet المخفية في الراوتر (LAN فقط بدون فتح WAN) عبر مسار devicemanagement/config من داخل تبويب الأدوات، مع نافذة إعداد وفحص جسر Telnet (root / Vodafone / admin، منفذ 23 / 2323) لتشغيل تثبيت الترددات وتحديد السرعة، وإصلاح التحقق من نجاح تسجيل دخول Telnet."
+          gh release delete v2.0.0 --yes || true
+          git tag -f v2.0.0
+          git push -f origin v2.0.0
+          gh release create v2.0.0 RouterPulse-D2.apk \
+            --title "RouterPulse D2 v2.0.0 (Vodafone D2-220G1)" \
+            --notes "إصدار v2.0.0 الضخم: أيقونة تطبيق احترافية جديدة (Android Adaptive / iOS / Web)، خط Tajawal العربي والإنجليزي العريض Bold في كامل التطبيق، إيقاف التقطع والوميض تماماً في قائمة الأجهزة والبيانات (كاش ثابت + تحديث متسلسل 10 ثوانٍ + ترتيب ثابت)، حاسبة استهلاك يومية حقيقية وتحديد عدة أيام أو تاريخ بداية مع حد يومي وإجراءات تلقائية (تنبيه/تقليل سرعة/حظر/3G/إيقاف بيانات)، إدارة حقيقية للقائمة البيضاء والسوداء (Whitelist/Blacklist) مع تحذير حماية هاتفك، وإصلاح كود Wi-Fi QR بالكامل مع حفظ الباسورد محلياً."

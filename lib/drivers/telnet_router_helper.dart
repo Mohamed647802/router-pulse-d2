@@ -70,4 +70,57 @@ abstract class TelnetRouterHelper {
     final hexMask = mask.toRadixString(16).toUpperCase();
     return 'echo -e "AT+QCFG=\\"band\\",0,$hexMask,0\\r" > /dev/ttyUSB2 && echo OK';
   }
+
+  /// Non-destructive per-IP byte accounting via a dedicated iptables `RP_ACCT` chain.
+  /// Rules only use `-j RETURN` so no packets are ever blocked or dropped.
+  static String buildPerIpAccountingCommand(List<String> ips) {
+    final safeIps = ips
+        .map((ip) => ip.replaceAll(RegExp(r'[^0-9.]'), ''))
+        .where((ip) => ip.split('.').length == 4)
+        .toSet()
+        .toList();
+    final buf = StringBuffer()
+      ..write('iptables -N RP_ACCT 2>/dev/null; ')
+      ..write('iptables -C FORWARD -j RP_ACCT 2>/dev/null || iptables -I FORWARD 1 -j RP_ACCT; ');
+    for (final ip in safeIps) {
+      buf
+        ..write('iptables -C RP_ACCT -d $ip -j RETURN 2>/dev/null || iptables -A RP_ACCT -d $ip -j RETURN; ')
+        ..write('iptables -C RP_ACCT -s $ip -j RETURN 2>/dev/null || iptables -A RP_ACCT -s $ip -j RETURN; ');
+    }
+    buf.write('iptables -L RP_ACCT -v -n -x; echo RP_OK');
+    return buf.toString();
+  }
+
+  /// Parses `iptables -L RP_ACCT -v -n -x` output into exact RX/TX bytes per LAN IP.
+  static Map<String, ({int rx, int tx})> parseIptablesAccounting(
+    String output,
+    Set<String> targetIps,
+  ) {
+    final rxMap = <String, int>{};
+    final txMap = <String, int>{};
+    final lineRe = RegExp(
+      r'^\s*\d+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+([0-9./]+)\s+([0-9./]+)',
+    );
+    for (final rawLine in output.split('\n')) {
+      final m = lineRe.firstMatch(rawLine);
+      if (m == null) continue;
+      final bytes = int.tryParse(m.group(1) ?? '') ?? 0;
+      final src = (m.group(2) ?? '').split('/').first;
+      final dst = (m.group(3) ?? '').split('/').first;
+      if (targetIps.contains(dst)) {
+        rxMap[dst] = (rxMap[dst] ?? 0) + bytes;
+      } else if (targetIps.contains(src)) {
+        txMap[src] = (txMap[src] ?? 0) + bytes;
+      }
+    }
+    final result = <String, ({int rx, int tx})>{};
+    for (final ip in targetIps) {
+      final rx = rxMap[ip] ?? 0;
+      final tx = txMap[ip] ?? 0;
+      if (rx > 0 || tx > 0) {
+        result[ip] = (rx: rx, tx: tx);
+      }
+    }
+    return result;
+  }
 }

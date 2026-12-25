@@ -21,6 +21,33 @@ class AppTheme {
   static const Color infoBlue = Color(0xFF3B82F6);
   static const Color cyanAccent = Color(0xFF06B6D4);
 
+  static const String fontFamily = 'Tajawal';
+
+  static TextTheme _buildBoldTextTheme(TextTheme base, Color color) {
+    final themed = base.apply(
+      fontFamily: fontFamily,
+      bodyColor: color,
+      displayColor: color,
+    );
+    return themed.copyWith(
+      displayLarge: themed.displayLarge?.copyWith(fontWeight: FontWeight.w900, height: 1.2),
+      displayMedium: themed.displayMedium?.copyWith(fontWeight: FontWeight.w900, height: 1.2),
+      displaySmall: themed.displaySmall?.copyWith(fontWeight: FontWeight.w800, height: 1.22),
+      headlineLarge: themed.headlineLarge?.copyWith(fontWeight: FontWeight.w900, height: 1.22),
+      headlineMedium: themed.headlineMedium?.copyWith(fontWeight: FontWeight.w800, height: 1.24),
+      headlineSmall: themed.headlineSmall?.copyWith(fontWeight: FontWeight.w800, height: 1.24),
+      titleLarge: themed.titleLarge?.copyWith(fontWeight: FontWeight.w800, height: 1.25),
+      titleMedium: themed.titleMedium?.copyWith(fontWeight: FontWeight.w800, height: 1.28),
+      titleSmall: themed.titleSmall?.copyWith(fontWeight: FontWeight.w700, height: 1.28),
+      bodyLarge: themed.bodyLarge?.copyWith(fontWeight: FontWeight.w700, height: 1.32),
+      bodyMedium: themed.bodyMedium?.copyWith(fontWeight: FontWeight.w700, height: 1.32),
+      bodySmall: themed.bodySmall?.copyWith(fontWeight: FontWeight.w700, height: 1.3),
+      labelLarge: themed.labelLarge?.copyWith(fontWeight: FontWeight.w800, height: 1.2),
+      labelMedium: themed.labelMedium?.copyWith(fontWeight: FontWeight.w700, height: 1.2),
+      labelSmall: themed.labelSmall?.copyWith(fontWeight: FontWeight.w700, height: 1.2),
+    );
+  }
+
   static ThemeData darkTheme() {
     final colorScheme = ColorScheme.fromSeed(
       seedColor: vodafoneRed,
@@ -31,11 +58,14 @@ class AppTheme {
       surface: darkSurface,
       error: dangerRed,
     );
+    final base = ThemeData.dark(useMaterial3: true);
 
     return ThemeData(
       useMaterial3: true,
       brightness: Brightness.dark,
+      fontFamily: fontFamily,
       colorScheme: colorScheme,
+      textTheme: _buildBoldTextTheme(base.textTheme, Colors.white),
       scaffoldBackgroundColor: darkBg,
       cardTheme: CardThemeData(
         color: darkCard,
@@ -53,8 +83,9 @@ class AppTheme {
         scrolledUnderElevation: 0,
         centerTitle: false,
         titleTextStyle: TextStyle(
+          fontFamily: fontFamily,
           fontSize: 20,
-          fontWeight: FontWeight.w700,
+          fontWeight: FontWeight.w800,
           color: Colors.white,
         ),
       ),
@@ -64,14 +95,16 @@ class AppTheme {
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
             return const TextStyle(
+              fontFamily: fontFamily,
               fontSize: 12,
-              fontWeight: FontWeight.w700,
+              fontWeight: FontWeight.w800,
               color: vodafoneCrimson,
             );
           }
           return const TextStyle(
-            fontSize: 11,
-            fontWeight: FontWeight.w500,
+            fontFamily: fontFamily,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700,
             color: Color(0xFF94A3B8),
           );
         }),
@@ -106,7 +139,11 @@ class AppTheme {
           elevation: 0,
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          textStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+          textStyle: const TextStyle(
+            fontFamily: fontFamily,
+            fontWeight: FontWeight.w800,
+            fontSize: 15,
+          ),
         ),
       ),
       filledButtonTheme: FilledButtonThemeData(
@@ -115,7 +152,29 @@ class AppTheme {
           foregroundColor: Colors.white,
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          textStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+          textStyle: const TextStyle(
+            fontFamily: fontFamily,
+            fontWeight: FontWeight.w800,
+            fontSize: 15,
+          ),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          textStyle: const TextStyle(
+            fontFamily: fontFamily,
+            fontWeight: FontWeight.w800,
+            fontSize: 14.5,
+          ),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          textStyle: const TextStyle(
+            fontFamily: fontFamily,
+            fontWeight: FontWeight.w800,
+            fontSize: 14,
+          ),
         ),
       ),
       chipTheme: ChipThemeData(
@@ -138,11 +197,14 @@ class AppTheme {
       surface: lightSurface,
       error: dangerRed,
     );
+    final base = ThemeData.light(useMaterial3: true);
 
     return ThemeData(
       useMaterial3: true,
       brightness: Brightness.light,
+      fontFamily: fontFamily,
       colorScheme: colorScheme,
+      textTheme: _buildBoldTextTheme(base.textTheme, const Color(0xFF111827)),
       scaffoldBackgroundColor: lightBg,
       cardTheme: CardThemeData(
         color: lightCard,
@@ -160,8 +222,9 @@ class AppTheme {
         scrolledUnderElevation: 0,
         centerTitle: false,
         titleTextStyle: TextStyle(
+          fontFamily: fontFamily,
           fontSize: 20,
-          fontWeight: FontWeight.w700,
+          fontWeight: FontWeight.w800,
           color: Color(0xFF111827),
         ),
       ),
@@ -171,14 +234,16 @@ class AppTheme {
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
             return const TextStyle(
+              fontFamily: fontFamily,
               fontSize: 12,
-              fontWeight: FontWeight.w700,
+              fontWeight: FontWeight.w800,
               color: vodafoneRed,
             );
           }
           return const TextStyle(
-            fontSize: 11,
-            fontWeight: FontWeight.w500,
+            fontFamily: fontFamily,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700,
             color: Color(0xFF64748B),
           );
         }),
@@ -213,7 +278,11 @@ class AppTheme {
           elevation: 0,
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          textStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+          textStyle: const TextStyle(
+            fontFamily: fontFamily,
+            fontWeight: FontWeight.w800,
+            fontSize: 15,
+          ),
         ),
       ),
       filledButtonTheme: FilledButtonThemeData(
@@ -222,7 +291,29 @@ class AppTheme {
           foregroundColor: Colors.white,
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          textStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+          textStyle: const TextStyle(
+            fontFamily: fontFamily,
+            fontWeight: FontWeight.w800,
+            fontSize: 15,
+          ),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          textStyle: const TextStyle(
+            fontFamily: fontFamily,
+            fontWeight: FontWeight.w800,
+            fontSize: 14.5,
+          ),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          textStyle: const TextStyle(
+            fontFamily: fontFamily,
+            fontWeight: FontWeight.w800,
+            fontSize: 14,
+          ),
         ),
       ),
       chipTheme: ChipThemeData(

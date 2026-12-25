@@ -113,6 +113,32 @@ class LocalStorageService {
     }
   }
 
+  Future<void> saveWifiQrPassword(
+    String profileId,
+    String key,
+    String password,
+  ) async {
+    final k = 'rp_wifi_qr_${profileId}_$key';
+    try {
+      await _secure
+          .write(key: k, value: password)
+          .timeout(const Duration(seconds: 2));
+    } catch (_) {
+      await _p.setString('${k}_fallback', password);
+    }
+  }
+
+  Future<String?> getWifiQrPassword(String profileId, String key) async {
+    final k = 'rp_wifi_qr_${profileId}_$key';
+    try {
+      return await _secure
+          .read(key: k)
+          .timeout(const Duration(seconds: 2));
+    } catch (_) {
+      return _p.getString('${k}_fallback');
+    }
+  }
+
   // ---- Router Profiles ----
   List<RouterProfile> loadProfiles() {
     final raw = _p.getString(_profilesKey);

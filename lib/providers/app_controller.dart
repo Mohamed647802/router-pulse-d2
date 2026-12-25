@@ -102,6 +102,18 @@ class AppController extends ChangeNotifier {
   bool? get routerTelnetEnabled => _routerTelnetEnabled;
   bool get isTelnetBridgeActive => _driver?.isTelnetBridgeActive ?? false;
 
+  bool _isRefreshing = false;
+  MacFilterState _macFilterState = const MacFilterState();
+  MacFilterState get macFilterState => _macFilterState;
+  String? _dailyLimitAlertBanner;
+  String? get dailyLimitAlertBanner => _dailyLimitAlertBanner;
+  DateTime? _lastQuotaPersistTime;
+
+  void dismissDailyLimitBanner() {
+    _dailyLimitAlertBanner = null;
+    notifyListeners();
+  }
+
   final List<TrafficPoint> _trafficHistory = [];
   List<TrafficPoint> get trafficHistory => List.unmodifiable(_trafficHistory);
 
@@ -417,6 +429,10 @@ class AppController extends ChangeNotifier {
     _smsInbox = [];
     _routerLedEnabled = null;
     _routerTelnetEnabled = null;
+    _isRefreshing = false;
+    _macFilterState = const MacFilterState();
+    _dailyLimitAlertBanner = null;
+    _lastQuotaPersistTime = null;
     _trafficHistory.clear();
     _newlyDetectedDevices = [];
     _sessionConflict = false;
@@ -426,7 +442,7 @@ class AppController extends ChangeNotifier {
 
   void _startBackgroundPolling() {
     _stopBackgroundPolling();
-    _pollTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+    _pollTimer = Timer.periodic(const Duration(seconds: 10), (_) {
       if (isLoggedIn) {
         refreshLiveMetrics();
       }
@@ -447,18 +463,17 @@ class AppController extends ChangeNotifier {
 
   Future<void> refreshAll() async {
     final drv = _driver;
-    if (drv == null) return;
+    if (drv == null || _isRefreshing) return;
+    _isRefreshing = true;
     try {
       // Gentle sequential / paired fetches to avoid overloading embedded router HTTP servers
       try {
-        final pair1 = await Future.wait([
-          drv.fetchStatus(),
-          drv.fetchLteSignal(),
-        ]);
+        final st = await drv.fetchStatus();
         if (_driver != drv) return;
-        final st = pair1[0] as RouterStatus;
+        final sig = await drv.fetchLteSignal();
+        if (_driver != drv) return;
         _status = st;
-        _lteSignal = pair1[1] as LteSignalInfo;
+        _lteSignal = sig;
         _recordTrafficPoint(st);
         _updateTodayDailyUsage(st);
 
@@ -493,6 +508,13 @@ class AppController extends ChangeNotifier {
       }
 
       try {
+        final mf = await drv.fetchMacFilterState();
+        if (_driver != drv) return;
+        _macFilterState = mf;
+        notifyListeners();
+      } catch (_) {}
+
+      try {
         final devs = await drv.fetchConnectedDevices();
         if (_driver != drv) return;
         _processDevices(devs);
@@ -502,7 +524,9 @@ class AppController extends ChangeNotifier {
       try {
         final wifi = await drv.fetchWifiConfig();
         if (_driver != drv) return;
-        _wifiConfig = wifi;
+        _wifiConfig = (wifi.ssid24.isEmpty && (_currentWifiSsid ?? '').isNotEmpty)
+            ? wifi.copyWith(ssid24: _currentWifiSsid!)
+            : wifi;
         notifyListeners();
       } catch (_) {}
 
@@ -540,22 +564,32 @@ class AppController extends ChangeNotifier {
     } catch (e) {
       _lastError = e.toString();
       notifyListeners();
+    } finally {
+      _isRefreshing = false;
     }
   }
 
   Future<void> refreshLiveMetrics() async {
-    if (_driver == null) return;
+    final drv = _driver;
+    if (drv == null || _isRefreshing) return;
+    _isRefreshing = true;
     try {
-      final st = await _driver!.fetchStatus();
-      final sig = await _driver!.fetchLteSignal();
-      final devs = await _driver!.fetchConnectedDevices();
+      final st = await drv.fetchStatus(lightweight: true);
+      if (_driver != drv) return;
+      final sig = await drv.fetchLteSignal();
+      if (_driver != drv) return;
+      final devs = await drv.fetchConnectedDevices();
+      if (_driver != drv) return;
       _status = st;
       _lteSignal = sig;
       _processDevices(devs);
       _recordTrafficPoint(st);
       _updateTodayDailyUsage(st);
       notifyListeners();
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      _isRefreshing = false;
+    }
   }
 
   void _recordTrafficPoint(RouterStatus st) {
@@ -572,14 +606,226 @@ class AppController extends ChangeNotifier {
   }
 
   void _updateTodayDailyUsage(RouterStatus st) {
+    final totalBytes = st.totalWanBytes;
+    if (totalBytes <= 0) return;
+
     final now = DateTime.now();
-    final key =
-        '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
-    final usedToday = _quotaConfig.dailyUsageGb[key] ?? 0.0;
-    final incrementGb = (st.rxSpeedMbps + st.txSpeedMbps) * 0.00045;
+    final todayKey = QuotaConfig.dateKey(now);
+    final prevDate = _quotaConfig.lastTrackedDate;
+    final prevBytes = _quotaConfig.lastTrackedWanBytes;
+
+    int deltaBytes = 0;
+    if (prevBytes <= 0 || prevDate.isEmpty) {
+      deltaBytes = 0;
+    } else if (totalBytes >= prevBytes) {
+      deltaBytes = totalBytes - prevBytes;
+    } else {
+      // Router rebooted or traffic counter reset
+      deltaBytes = totalBytes;
+    }
+
     final updated = Map<String, double>.from(_quotaConfig.dailyUsageGb);
-    updated[key] = double.parse((usedToday + incrementGb).toStringAsFixed(2));
-    _quotaConfig = _quotaConfig.copyWith(dailyUsageGb: updated);
+    final prevTodayGb = updated[todayKey] ?? 0.0;
+    final deltaGb = deltaBytes / (1024 * 1024 * 1024);
+    updated[todayKey] = double.parse((prevTodayGb + deltaGb).toStringAsFixed(3));
+
+    final dayChanged = prevDate != todayKey;
+    _quotaConfig = _quotaConfig.copyWith(
+      dailyUsageGb: updated,
+      lastTrackedWanBytes: totalBytes,
+      lastTrackedDate: todayKey,
+    );
+
+    final shouldPersist = deltaBytes > 0 ||
+        dayChanged ||
+        _lastQuotaPersistTime == null ||
+        now.difference(_lastQuotaPersistTime!).inSeconds >= 30;
+    if (shouldPersist) {
+      _lastQuotaPersistTime = now;
+      unawaited(storage.saveQuotaConfig(_quotaConfig));
+    }
+
+    if (_quotaConfig.isDailyLimitReached(now) &&
+        _quotaConfig.lastDailyActionTriggeredDate != todayKey) {
+      _quotaConfig = _quotaConfig.copyWith(lastDailyActionTriggeredDate: todayKey);
+      _lastQuotaPersistTime = now;
+      unawaited(storage.saveQuotaConfig(_quotaConfig));
+      final usedStr = Formatters.formatGb(_quotaConfig.todayUsageGb(now));
+      final capStr = Formatters.formatGb(_quotaConfig.dailyLimitGb);
+      _dailyLimitAlertBanner = isArabic
+          ? 'تم الوصول للحد اليومي! استهلاك اليوم $usedStr من أصل $capStr.'
+          : 'Daily cap reached! Today: $usedStr / $capStr.';
+      unawaited(executeDailyLimitAction());
+    }
+  }
+
+  Future<DriverActionResult> executeDailyLimitAction() async {
+    final drv = _driver;
+    if (drv == null) {
+      return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
+    }
+    final action = _quotaConfig.dailyLimitAction;
+    final targetSet = _quotaConfig.dailyActionTargetMacs
+        .map(Formatters.normalizeMac)
+        .toSet();
+    final capMbps = _quotaConfig.dailyThrottleMbps > 0
+        ? _quotaConfig.dailyThrottleMbps
+        : 2.0;
+
+    switch (action) {
+      case 'alert_only':
+        final usedStr = Formatters.formatGb(_quotaConfig.todayUsageGb(DateTime.now()));
+        final capStr = Formatters.formatGb(_quotaConfig.dailyLimitGb);
+        _dailyLimitAlertBanner = isArabic
+            ? 'تنبيه الحد اليومي: استهلاك اليوم $usedStr من أصل $capStr.'
+            : 'Daily limit alert: Today $usedStr / $capStr.';
+        notifyListeners();
+        return DriverActionResult.ok(
+          'تم تفعيل تنبيه الحد اليومي بنجاح',
+          'Daily limit alert triggered',
+        );
+      case 'throttle_all':
+        final targets = _devices
+            .where((d) => d.isOnline && !d.isBlocked && !d.isAdminDevice)
+            .toList();
+        if (targets.isEmpty) {
+          return DriverActionResult.fail(
+            'لا توجد أجهزة متصلة لتقليل سرعتها',
+            'No online non-admin devices found to throttle',
+          );
+        }
+        return applySpeedLimitToDevices(targets: targets, downloadMbps: capMbps);
+      case 'throttle_selected':
+        final targets = _devices
+            .where((d) => targetSet.contains(d.normalizedMac))
+            .toList();
+        if (targets.isEmpty) {
+          return DriverActionResult.fail(
+            'اختر جهازاً واحداً على الأقل لإجراء تقليل السرعة',
+            'Select at least one target device to throttle',
+          );
+        }
+        return applySpeedLimitToDevices(targets: targets, downloadMbps: capMbps);
+      case 'block_selected':
+        final adminMacs = _devices
+            .where((d) => d.isAdminDevice)
+            .map((d) => d.normalizedMac)
+            .toSet();
+        final macsToBlock = targetSet.difference(adminMacs);
+        if (macsToBlock.isEmpty) {
+          return DriverActionResult.fail(
+            'لا توجد أجهزة محددة (غير جهازك) للحظر',
+            'No selected non-admin devices to block',
+          );
+        }
+        if (_macFilterState.mode == MacFilterMode.whitelist) {
+          final next = _macFilterState.macs
+              .map(Formatters.normalizeMac)
+              .where((m) => !macsToBlock.contains(m))
+              .toList();
+          return applyMacFilter(mode: MacFilterMode.whitelist, macs: next);
+        } else {
+          final next = {
+            ..._macFilterState.macs.map(Formatters.normalizeMac),
+            ...macsToBlock,
+          }.toList();
+          return applyMacFilter(mode: MacFilterMode.blacklist, macs: next);
+        }
+      case 'switch_3g':
+        return changeNetworkMode('3G_ONLY');
+      case 'pause_data':
+        return toggleMobileData(false);
+      default:
+        return DriverActionResult.ok(
+          'تم تنفيذ تنبيه الحد اليومي',
+          'Daily limit alert active',
+        );
+    }
+  }
+
+  Future<DriverActionResult> applySpeedLimitToDevices({
+    required List<ConnectedDevice> targets,
+    double? downloadMbps,
+  }) async {
+    final drv = _driver;
+    if (drv == null) {
+      return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
+    }
+    if (targets.isEmpty) {
+      return DriverActionResult.fail('لم يتم تحديد أجهزة', 'No devices selected');
+    }
+    int okCount = 0;
+    int failCount = 0;
+    DriverActionResult? lastFail;
+    final upload = downloadMbps == null ? null : (downloadMbps * 0.4);
+    for (final d in targets) {
+      final res = await drv.setDeviceSpeedLimit(
+        mac: d.mac,
+        ip: d.ip,
+        downloadMbps: downloadMbps,
+        uploadMbps: upload,
+      );
+      if (res.success) {
+        okCount++;
+      } else {
+        failCount++;
+        lastFail = res;
+      }
+    }
+    if (okCount > 0) {
+      final devs = await drv.fetchConnectedDevices();
+      if (_driver == drv) _processDevices(devs);
+      notifyListeners();
+      final speedLabel = downloadMbps == null
+          ? (isArabic ? 'سرعة مفتوحة' : 'Unlimited')
+          : '${downloadMbps.toStringAsFixed(1)} Mbps';
+      return DriverActionResult.ok(
+        failCount == 0
+            ? 'تم تطبيق $speedLabel على $okCount جهاز بنجاح'
+            : 'تم التطبيق على $okCount جهاز وفشل $failCount جهاز',
+        failCount == 0
+            ? 'Applied $speedLabel to $okCount device(s)'
+            : 'Applied to $okCount device(s), $failCount failed',
+      );
+    }
+    return lastFail ??
+        DriverActionResult.fail(
+          'تعذر تطبيق حد السرعة على الأجهزة المحددة',
+          'Failed to apply speed limit to selected devices',
+        );
+  }
+
+  Future<DriverActionResult> applyMacFilter({
+    required MacFilterMode mode,
+    required List<String> macs,
+  }) async {
+    final drv = _driver;
+    if (drv == null) {
+      return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
+    }
+    final labels = <String, String>{};
+    for (final d in _devices) {
+      labels[d.normalizedMac] = d.displayName;
+    }
+    final res = await drv.applyMacFilter(
+      mode: mode,
+      macs: macs,
+      macLabels: labels,
+    );
+    if (res.success) {
+      try {
+        _macFilterState = await drv.fetchMacFilterState();
+        final devs = await drv.fetchConnectedDevices();
+        if (_driver == drv) _processDevices(devs);
+      } catch (_) {}
+      _addHistory(
+        'MAC_FILTER',
+        '${mode.name.toUpperCase()} (${macs.length})',
+        'mac_filter_${mode.name}',
+      );
+      notifyListeners();
+    }
+    return res;
   }
 
   void _processDevices(List<ConnectedDevice> raw) {
@@ -623,9 +869,18 @@ class AppController extends ChangeNotifier {
       }
     }
 
+    enriched.sort((a, b) {
+      if (a.isAdminDevice != b.isAdminDevice) return a.isAdminDevice ? -1 : 1;
+      if (a.isOnline != b.isOnline) return a.isOnline ? -1 : 1;
+      if (a.isBlocked != b.isBlocked) return a.isBlocked ? 1 : -1;
+      final nameCmp = a.displayName.toLowerCase().compareTo(b.displayName.toLowerCase());
+      if (nameCmp != 0) return nameCmp;
+      return a.normalizedMac.compareTo(b.normalizedMac);
+    });
+
     _devices = enriched;
-    final onlineCount = enriched.where((d) => d.isOnline).length;
-    if (_status != null && _status!.connectedDevicesCount == 0 && onlineCount > 0) {
+    if (raw.isNotEmpty && _status != null) {
+      final onlineCount = enriched.where((d) => d.isOnline && !d.isBlocked).length;
       _status = _status!.copyWith(connectedDevicesCount: onlineCount);
     }
     if (newlyFound.isNotEmpty) {
@@ -655,17 +910,25 @@ class AppController extends ChangeNotifier {
   }
 
   // ---- Device Actions ----
-  Future<DriverActionResult> blockDevice(ConnectedDevice device) async {
-    if (device.isAdminDevice) {
+  Future<DriverActionResult> blockDevice(
+    ConnectedDevice device, {
+    bool allowAdminSelfBlock = false,
+  }) async {
+    if (device.isAdminDevice && !allowAdminSelfBlock) {
       return DriverActionResult.fail(
         'تم منع الحظر تلقائياً: هذا هو جهاز الأدمن الحالي!',
-        'Blocked prevented: This is your current admin management phone!',
+        'Block prevented: This is your current admin management phone!',
       );
     }
     final res = await _driver!.blockDevice(device.mac, deviceName: device.displayName);
     if (res.success) {
       _addHistory(device.normalizedMac, device.displayName, 'blocked');
-      await refreshLiveMetrics();
+      try {
+        _macFilterState = await _driver!.fetchMacFilterState();
+        final devs = await _driver!.fetchConnectedDevices();
+        _processDevices(devs);
+      } catch (_) {}
+      notifyListeners();
     }
     return res;
   }
@@ -674,7 +937,12 @@ class AppController extends ChangeNotifier {
     final res = await _driver!.unblockDevice(device.mac);
     if (res.success) {
       _addHistory(device.normalizedMac, device.displayName, 'unblocked');
-      await refreshLiveMetrics();
+      try {
+        _macFilterState = await _driver!.fetchMacFilterState();
+        final devs = await _driver!.fetchConnectedDevices();
+        _processDevices(devs);
+      } catch (_) {}
+      notifyListeners();
     }
     return res;
   }
@@ -691,7 +959,11 @@ class AppController extends ChangeNotifier {
       uploadMbps: uploadMbps,
     );
     if (res.success) {
-      await refreshLiveMetrics();
+      try {
+        final devs = await _driver!.fetchConnectedDevices();
+        _processDevices(devs);
+      } catch (_) {}
+      notifyListeners();
     }
     return res;
   }

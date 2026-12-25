@@ -71,6 +71,7 @@ class DemoRouterDriver implements RouterDriver {
   );
 
   late List<ConnectedDevice> _devices;
+  MacFilterMode _macFilterMode = MacFilterMode.blacklist;
   final Set<String> _blockedMacs = {'A4:83:E7:91:22:10'};
   final List<StaticDhcpLease> _staticLeases = [
     const StaticDhcpLease(
@@ -272,7 +273,7 @@ class DemoRouterDriver implements RouterDriver {
   Future<bool> keepSessionAlive() async => _authenticated;
 
   @override
-  Future<RouterStatus> fetchStatus() async {
+  Future<RouterStatus> fetchStatus({bool lightweight = false}) async {
     // Increment traffic realistically on each poll
     final rxSpeed = _mobileDataEnabled ? (22.0 + _rng.nextDouble() * 34.0) : 0.0;
     final txSpeed = _mobileDataEnabled ? (5.0 + _rng.nextDouble() * 11.0) : 0.0;
@@ -340,35 +341,97 @@ class DemoRouterDriver implements RouterDriver {
   }
 
   @override
-  Future<List<String>> fetchBlockedMacs() async => _blockedMacs.toList();
+  Future<List<String>> fetchBlockedMacs() async =>
+      _macFilterMode == MacFilterMode.blacklist ? _blockedMacs.toList() : const [];
+
+  @override
+  Future<MacFilterState> fetchMacFilterState() async => MacFilterState(
+        mode: _macFilterMode,
+        macs: _blockedMacs.toList(),
+        rawModeValue: _macFilterMode.name,
+        source: 'firewall',
+      );
+
+  @override
+  Future<DriverActionResult> applyMacFilter({
+    required MacFilterMode mode,
+    required List<String> macs,
+    Map<String, String> macLabels = const {},
+  }) async {
+    final clean = <String>[];
+    final seen = <String>{};
+    for (final raw in macs) {
+      final norm = Formatters.normalizeMac(raw);
+      if (norm.isNotEmpty && seen.add(norm)) {
+        clean.add(norm);
+      }
+    }
+    _macFilterMode = mode;
+    _blockedMacs
+      ..clear()
+      ..addAll(clean);
+
+    _devices = _devices.map((d) {
+      final inList = _blockedMacs.contains(d.normalizedMac);
+      final blocked = switch (mode) {
+        MacFilterMode.disabled => false,
+        MacFilterMode.blacklist => inList,
+        MacFilterMode.whitelist => !inList,
+      };
+      if (blocked) {
+        return d.copyWith(isBlocked: true, isOnline: false, currentSpeedMbps: 0);
+      }
+      return d.copyWith(isBlocked: false, isOnline: true);
+    }).toList();
+
+    _log(
+      'POST',
+      '/web/v1/setting/firewall/macblackwhileconfig',
+      'mode=${mode.name} macs=${clean.length}',
+    );
+    final labelAr = switch (mode) {
+      MacFilterMode.disabled => 'تم إيقاف فلتر MAC (الكل مسموح)',
+      MacFilterMode.blacklist => 'تم تطبيق القائمة السوداء (${clean.length} جهاز)',
+      MacFilterMode.whitelist => 'تم تطبيق القائمة البيضاء (${clean.length} جهاز مسموح)',
+    };
+    final labelEn = switch (mode) {
+      MacFilterMode.disabled => 'MAC filter disabled (all devices allowed)',
+      MacFilterMode.blacklist => 'Blacklist applied (${clean.length} device(s))',
+      MacFilterMode.whitelist => 'Whitelist applied (${clean.length} allowed device(s))',
+    };
+    return DriverActionResult.ok(labelAr, labelEn);
+  }
 
   @override
   Future<DriverActionResult> blockDevice(String mac, {String? deviceName}) async {
     final clean = Formatters.normalizeMac(mac);
-    _blockedMacs.add(clean);
-    _devices = _devices.map((d) {
-      if (d.normalizedMac == clean) {
-        return d.copyWith(isBlocked: true, isOnline: false, currentSpeedMbps: 0);
-      }
-      return d;
-    }).toList();
+    if (_macFilterMode == MacFilterMode.whitelist) {
+      final next = _blockedMacs.where((m) => m != clean).toList();
+      await applyMacFilter(mode: MacFilterMode.whitelist, macs: next);
+    } else {
+      final next = {..._blockedMacs, clean}.toList();
+      await applyMacFilter(mode: MacFilterMode.blacklist, macs: next);
+    }
     _log('POST', '/cgi-bin/mac_filter.cgi', 'Blocked $clean');
     return DriverActionResult.ok(
-      'تم حظر الجهاز ($clean) وإضافته للقائمة السوداء',
-      'Device ($clean) blocked and added to MAC blacklist',
+      'تم حظر الجهاز ($clean) وتحديث فلتر MAC',
+      'Device ($clean) blocked and MAC filter updated',
     );
   }
 
   @override
   Future<DriverActionResult> unblockDevice(String mac) async {
     final clean = Formatters.normalizeMac(mac);
-    _blockedMacs.remove(clean);
-    _devices = _devices.map((d) {
-      if (d.normalizedMac == clean) {
-        return d.copyWith(isBlocked: false, isOnline: true);
-      }
-      return d;
-    }).toList();
+    if (_macFilterMode == MacFilterMode.whitelist) {
+      final next = {..._blockedMacs, clean}.toList();
+      await applyMacFilter(mode: MacFilterMode.whitelist, macs: next);
+    } else {
+      final next = _blockedMacs.where((m) => m != clean).toList();
+      final nextMode = _macFilterMode == MacFilterMode.disabled
+          ? MacFilterMode.disabled
+          : MacFilterMode.blacklist;
+      await applyMacFilter(mode: nextMode, macs: next);
+    }
     _log('POST', '/cgi-bin/mac_filter.cgi', 'Unblocked $clean');
     return DriverActionResult.ok(
       'تم فك حظر الجهاز ($clean)',

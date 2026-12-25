@@ -168,6 +168,50 @@ class DashboardScreen extends StatelessWidget {
               ),
             ),
 
+          if (ctrl.dailyLimitAlertBanner != null)
+            Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: AppTheme.dangerRed.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: AppTheme.dangerRed.withValues(alpha: 0.6)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.data_usage_rounded, color: AppTheme.dangerRed),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          ctrl.dailyLimitAlertBanner!,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        onPressed: ctrl.dismissDailyLimitBanner,
+                        icon: const Icon(Icons.close_rounded, size: 18),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  FilledButton.tonalIcon(
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(builder: (_) => const QuotaManagerScreen()),
+                    ),
+                    icon: const Icon(Icons.tune_rounded, size: 16),
+                    label: Text(ar ? 'إدارة الحد اليومي والاستهلاك' : 'Manage Daily Limit'),
+                  ),
+                ],
+              ),
+            ),
+
           if (ctrl.newlyDetectedDevices.isNotEmpty)
             Container(
               margin: const EdgeInsets.only(bottom: 12),
@@ -415,6 +459,13 @@ class DashboardScreen extends StatelessWidget {
                             spacing: 6,
                             runSpacing: 6,
                             children: [
+                              StatusPill(
+                                label: '${ar ? "اليوم:" : "Today:"} ${Formatters.formatGb(quota.todayUsageGb(now))}',
+                                color: quota.isDailyLimitReached(now)
+                                    ? AppTheme.dangerRed
+                                    : AppTheme.cyanAccent,
+                                icon: Icons.today_rounded,
+                              ),
                               StatusPill(
                                 label: '$daysLeft ${s.daysLeft}',
                                 color: AppTheme.infoBlue,

@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../core/l10n/app_strings.dart';
 import '../../core/theme/app_theme.dart';
 import '../../providers/app_controller.dart';
+import '../widgets/wifi_qr_dialog.dart';
 import 'dashboard_screen.dart';
 import 'devices_screen.dart';
 import 'lte_signal_screen.dart';
@@ -22,40 +22,7 @@ class _HomeShellState extends State<HomeShell> {
   int _index = 0;
 
   void _openQuickWifiQr(BuildContext context, AppController ctrl) {
-    final wifi = ctrl.wifiConfig;
-    if (wifi == null) return;
-    final ar = ctrl.isArabic;
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(ar ? 'مسح للاتصال بالواي فاي' : 'Scan to Join Wi-Fi'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(18),
-              ),
-              child: QrImageView(
-                data: wifi.qrPayload(),
-                size: 210,
-                backgroundColor: Colors.white,
-              ),
-            ),
-            const SizedBox(height: 10),
-            Text(wifi.ssid24, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-          ],
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(ar ? 'تم' : 'Done'),
-          ),
-        ],
-      ),
-    );
+    showWifiQrDialog(context, ctrl);
   }
 
   @override
