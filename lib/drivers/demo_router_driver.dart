@@ -27,6 +27,7 @@ class DemoRouterDriver implements RouterDriver {
   String _primaryDns = '1.1.1.1';
   String _secondaryDns = '1.0.0.1';
   bool _upnpEnabled = false;
+  bool _ledEnabled = true;
 
   LteSignalInfo _signal = const LteSignalInfo(
     rsrp: -83,
@@ -548,10 +549,63 @@ class DemoRouterDriver implements RouterDriver {
   @override
   Future<DriverActionResult> rebootRouter() async {
     _bootTime = DateTime.now();
-    _log('POST', '/cgi-bin/reboot.cgi', '{"reboot":"initiated"}');
+    _log('POST', '/web/v1/setting/system/maintenance/reboot', '{"code":200}');
     return DriverActionResult.ok(
       'تم إرسال أمر إعادة تشغيل الراوتر (محاكاة: عاد للعمل)',
       'Router reboot initiated (Demo: back online)',
+    );
+  }
+
+  @override
+  Future<bool?> fetchRouterLedEnabled() async => _ledEnabled;
+
+  @override
+  Future<DriverActionResult> setRouterLedEnabled(bool enabled) async {
+    _ledEnabled = enabled;
+    _log('POST', '/web/v1/setting/system/ledtimingstatus', '{"LedEnable":${enabled ? 1 : 0}}');
+    return DriverActionResult.ok(
+      enabled ? 'تم تشغيل لمبات الراوتر' : 'تم إطفاء لمبات الراوتر',
+      enabled ? 'Router LEDs turned on' : 'Router LEDs turned off',
+    );
+  }
+
+  @override
+  Future<DriverActionResult> clearTrafficStats() async {
+    _totalRxBytes = 0;
+    _totalTxBytes = 0;
+    _log('DELETE', '/web/v1/setting/network/wan/cleartraffic', '{"code":200}');
+    return DriverActionResult.ok(
+      'تم تصفير عداد استهلاك الراوتر بنجاح',
+      'Router traffic counters reset',
+    );
+  }
+
+  @override
+  Future<DriverActionResult> syncRouterQuotaPlan({
+    required double totalGb,
+    required int clearDay,
+  }) async {
+    _log(
+      'POST',
+      '/web/v1/setting/network/wan/trafficdataconf',
+      '{"DataPlan":$totalGb,"ClearDate":$clearDay}',
+    );
+    return DriverActionResult.ok(
+      'تمت مزامنة الباقة مع الراوتر',
+      'Quota plan synced with router',
+    );
+  }
+
+  @override
+  Future<DriverActionResult> syncScheduledReboot({required bool enabled}) async {
+    _log(
+      'POST',
+      '/web/v1/setting/system/maintenance/scheduledreboot/config',
+      '{"Status":${enabled ? 1 : 0}}',
+    );
+    return DriverActionResult.ok(
+      'تم حفظ جدولة إعادة التشغيل',
+      'Scheduled reboot updated',
     );
   }
 

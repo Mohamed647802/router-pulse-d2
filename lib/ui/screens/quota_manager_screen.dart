@@ -303,6 +303,53 @@ class _QuotaManagerScreenState extends State<QuotaManagerScreen> {
                   icon: const Icon(Icons.save_rounded),
                   label: Text(ar ? 'حفظ إعدادات الباقة' : 'Save Quota Settings'),
                 ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final confirmed = await showDialog<bool>(
+                      context: context,
+                      builder: (dialogCtx) => AlertDialog(
+                        title: Text(
+                          ar ? 'تصفير عداد الراوتر' : 'Reset Router Traffic Counter',
+                        ),
+                        content: Text(
+                          ar
+                              ? 'هل أنت متأكد من تصفير عدادات استهلاك البيانات داخل الراوتر لبداية دورة جديدة؟'
+                              : 'Are you sure you want to clear the router traffic counters for a new billing cycle?',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(dialogCtx, false),
+                            child: Text(ar ? 'إلغاء' : 'Cancel'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(dialogCtx, true),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: AppTheme.dangerRed,
+                            ),
+                            child: Text(ar ? 'تصفير العداد' : 'Reset Counter'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirmed == true && context.mounted) {
+                      final res = await ctrl.clearRouterTrafficCounters();
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(ar ? res.messageAr : res.messageEn),
+                          ),
+                        );
+                      }
+                    }
+                  },
+                  icon: const Icon(Icons.restart_alt_rounded),
+                  label: Text(
+                    ar
+                        ? 'تصفير عداد الراوتر لبداية دورة جديدة'
+                        : 'Reset Router Traffic Counter',
+                  ),
+                ),
               ],
             ),
           ),

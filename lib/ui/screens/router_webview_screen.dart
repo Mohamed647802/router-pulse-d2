@@ -54,6 +54,10 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
   int _progress = 0;
   String? _loadError;
   final List<CapturedApiCall> _captured = [];
+  String? _capturedAuthToken;
+  String? _capturedCookie;
+  bool _sessionDetected = false;
+  bool _adoptingSession = false;
 
   static bool _isTrustedLocalHost(String host) {
     final h = host.toLowerCase().trim();
@@ -73,7 +77,10 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
 
   static String _snifferScript() => r'''
 (function() {
-  if (window.__rpSnifferInstalled) return;
+  if (window.__rpSnifferInstalled) {
+    if (window.__rpEmitStoredAuth) window.__rpEmitStoredAuth();
+    return;
+  }
   window.__rpSnifferInstalled = true;
 
   function redact(str) {
@@ -81,24 +88,11 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
     try {
       var s = String(str);
       s = s.replace(/"(password|passwd|psk|psk_24g|psk_5g|guest_key|key|pwd|Authorization|authorization|token)"\s*:\s*"[^"]*"/gi, '"$1":"***"');
-      s = s.replace(/(password|passwd|psk|key|pwd)=([^&\s]+)/gi, '$1=***');
+      s = s.replace(/(password|passwd|psk|key|pwd|token)=([^&\s]+)/gi, '$1=***');
       return s.slice(0, 320);
     } catch (e) {
       return '';
     }
-  }
-
-  function summarizeResponse(text) {
-    if (!text) return '';
-    try {
-      var parsed = JSON.parse(text);
-      if (parsed && typeof parsed === 'object') {
-        var topKeys = Object.keys(parsed).slice(0, 12);
-        var dataKeys = (parsed.data && typeof parsed.data === 'object') ? Object.keys(parsed.data).slice(0, 16) : [];
-        return 'JSON keys=' + JSON.stringify(topKeys) + (dataKeys.length ? ' dataKeys=' + JSON.stringify(dataKeys) : '');
-      }
-    } catch (e) {}
-    return redact(text);
   }
 
   function emit(payload) {
@@ -109,14 +103,111 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
     } catch (e) {}
   }
 
+  function emitAuth(token) {
+    try {
+      var ck = '';
+      try { ck = document.cookie || ''; } catch (e) {}
+      if ((token && String(token).trim()) || (ck && ck.trim())) {
+        emit({
+          type: 'auth',
+          token: token ? String(token).trim() : '',
+          cookie: ck
+        });
+      }
+    } catch (e) {}
+  }
+
+  function findStoredToken() {
+    var stores = [];
+    try { if (window.sessionStorage) stores.push(window.sessionStorage); } catch (e) {}
+    try { if (window.localStorage) stores.push(window.localStorage); } catch (e) {}
+    for (var s = 0; s < stores.length; s++) {
+      var st = stores[s];
+      try {
+        for (var i = 0; i < st.length; i++) {
+          var k = st.key(i) || '';
+          if (/auth|token/i.test(k)) {
+            var v = st.getItem(k);
+            if (v && String(v).trim().length >= 8 && String(v).trim().length <= 512) {
+              return String(v).trim();
+            }
+          }
+        }
+      } catch (e) {}
+    }
+    return '';
+  }
+
+  window.__rpEmitStoredAuth = function() {
+    emitAuth(findStoredToken());
+  };
+
+  function readAuthHeader(headers) {
+    if (!headers) return '';
+    try {
+      if (typeof headers.get === 'function') {
+        return headers.get('Authorization') || headers.get('authorization') || '';
+      }
+      if (Array.isArray(headers)) {
+        for (var i = 0; i < headers.length; i++) {
+          var pair = headers[i];
+          if (pair && pair.length >= 2 && /^authorization$/i.test(String(pair[0]))) {
+            return String(pair[1] || '');
+          }
+        }
+      } else if (typeof headers === 'object') {
+        var keys = Object.keys(headers);
+        for (var j = 0; j < keys.length; j++) {
+          if (/^authorization$/i.test(keys[j])) {
+            return String(headers[keys[j]] || '');
+          }
+        }
+      }
+    } catch (e) {}
+    return '';
+  }
+
+  function summarizeResponse(text) {
+    if (!text) return '';
+    try {
+      var parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object') {
+        var topKeys = Object.keys(parsed).slice(0, 12);
+        var parts = ['JSON keys=' + JSON.stringify(topKeys)];
+        var data = parsed.data;
+        if (data && typeof data === 'object') {
+          var dataKeys = Object.keys(data).slice(0, 16);
+          if (dataKeys.length) parts.push('dataKeys=' + JSON.stringify(dataKeys));
+          for (var i = 0; i < dataKeys.length; i++) {
+            var dk = dataKeys[i];
+            var dv = data[dk];
+            if (Array.isArray(dv) && dv.length > 0 && dv[0] && typeof dv[0] === 'object') {
+              parts.push(dk + '[0] keys=' + JSON.stringify(Object.keys(dv[0]).slice(0, 16)));
+            } else if (dv && typeof dv === 'object' && !Array.isArray(dv)) {
+              var nested = Object.keys(dv).slice(0, 16);
+              if (nested.length) parts.push(dk + ' keys=' + JSON.stringify(nested));
+            }
+          }
+        }
+        return parts.join(' ').slice(0, 600);
+      }
+    } catch (e) {}
+    return redact(text);
+  }
+
   var origFetch = window.fetch;
   if (origFetch) {
     window.fetch = function(input, init) {
       var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
       var method = (init && init.method) ? init.method : ((input && input.method) ? input.method : 'GET');
       var reqBody = (init && init.body) ? redact(init.body) : '';
+      var authVal = readAuthHeader(init && init.headers) || readAuthHeader(input && input.headers);
+      if (authVal) emitAuth(authVal);
       return origFetch.apply(this, arguments).then(function(res) {
         try {
+          if (res.status >= 200 && res.status < 300 && String(url).indexOf('/web/v1/') !== -1 && String(url).indexOf('/user/login') === -1) {
+            emitAuth(authVal || findStoredToken());
+          }
           var clone = res.clone();
           clone.text().then(function(txt) {
             emit({
@@ -134,17 +225,31 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
   }
 
   var origOpen = XMLHttpRequest.prototype.open;
+  var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
   var origSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function(method, url) {
     this.__rpMethod = method ? String(method).toUpperCase() : 'GET';
     this.__rpUrl = url ? String(url) : '';
+    this.__rpAuth = '';
     return origOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function(header, value) {
+    try {
+      if (/^authorization$/i.test(String(header || '')) && value) {
+        this.__rpAuth = String(value);
+        emitAuth(this.__rpAuth);
+      }
+    } catch (e) {}
+    return origSetHeader.apply(this, arguments);
   };
   XMLHttpRequest.prototype.send = function(body) {
     var xhr = this;
     var reqBody = body ? redact(body) : '';
     xhr.addEventListener('loadend', function() {
       try {
+        if (xhr.status >= 200 && xhr.status < 300 && String(xhr.__rpUrl || '').indexOf('/web/v1/') !== -1 && String(xhr.__rpUrl || '').indexOf('/user/login') === -1) {
+          emitAuth(xhr.__rpAuth || findStoredToken());
+        }
         emit({
           method: xhr.__rpMethod || 'GET',
           url: xhr.__rpUrl || '',
@@ -156,6 +261,8 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
     });
     return origSend.apply(this, arguments);
   };
+
+  window.__rpEmitStoredAuth();
 })();
 ''';
 
@@ -230,6 +337,26 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
     try {
       final decoded = jsonDecode(msg.message);
       if (decoded is! Map) return;
+
+      // Keep captured auth credentials strictly in memory; never log or copy them.
+      if (decoded['type'] == 'auth') {
+        final rawToken = decoded['token']?.toString().trim() ?? '';
+        final rawCookie = decoded['cookie']?.toString().trim() ?? '';
+        var changed = false;
+        if (rawToken.isNotEmpty && rawToken != _capturedAuthToken) {
+          _capturedAuthToken = rawToken;
+          changed = true;
+        }
+        if (rawCookie.isNotEmpty && rawCookie != _capturedCookie) {
+          _capturedCookie = rawCookie;
+          changed = true;
+        }
+        if (changed && mounted) {
+          setState(() {});
+        }
+        return;
+      }
+
       final url = decoded['url']?.toString() ?? '';
       if (url.isEmpty ||
           url.endsWith('.js') ||
@@ -239,23 +366,49 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
           url.endsWith('.woff2')) {
         return;
       }
+      final status = decoded['status'] is int
+          ? decoded['status'] as int
+          : int.tryParse(decoded['status']?.toString() ?? '');
       final call = CapturedApiCall(
         timestamp: DateTime.now(),
         method: decoded['method']?.toString() ?? 'GET',
         url: url,
-        status: decoded['status'] is int
-            ? decoded['status'] as int
-            : int.tryParse(decoded['status']?.toString() ?? ''),
+        status: status,
         requestPreview: decoded['request']?.toString() ?? '',
         responsePreview: decoded['response']?.toString() ?? '',
       );
+      final isAuthedWebV1Call = url.contains('/web/v1/') &&
+          !url.contains('/user/login') &&
+          (status ?? 0) >= 200 &&
+          (status ?? 0) < 300 &&
+          (_capturedAuthToken != null ||
+              (_capturedCookie != null && _capturedCookie!.isNotEmpty));
       if (mounted) {
         setState(() {
           _captured.insert(0, call);
-          if (_captured.length > 100) _captured.removeLast();
+          if (_captured.length > 250) _captured.removeLast();
+          if (isAuthedWebV1Call) _sessionDetected = true;
         });
       }
     } catch (_) {}
+  }
+
+  Future<void> _adoptSession(BuildContext context) async {
+    if (_adoptingSession) return;
+    setState(() => _adoptingSession = true);
+    try {
+      await context.read<AppController>().adoptWebViewSession(
+            host: _host,
+            useHttps: _useHttps,
+            authToken: _capturedAuthToken,
+            cookie: _capturedCookie,
+          );
+      if (context.mounted) {
+        Navigator.of(context).popUntil((r) => r.isFirst);
+      }
+    } finally {
+      if (mounted) setState(() => _adoptingSession = false);
+    }
   }
 
   void _switchScheme(bool https) {
@@ -509,6 +662,48 @@ class _RouterWebViewScreenState extends State<RouterWebViewScreen> {
                     ),
                   ),
                 Expanded(child: WebViewWidget(controller: _controller!)),
+                if (_capturedAuthToken != null || _sessionDetected)
+                  SafeArea(
+                    top: false,
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+                      decoration: BoxDecoration(
+                        color: Theme.of(context).colorScheme.surface,
+                        border: Border(
+                          top: BorderSide(
+                            color: AppTheme.successGreen.withValues(alpha: 0.45),
+                          ),
+                        ),
+                      ),
+                      child: FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppTheme.successGreen,
+                          foregroundColor: Colors.white,
+                          minimumSize: const Size.fromHeight(46),
+                        ),
+                        onPressed: _adoptingSession
+                            ? null
+                            : () => _adoptSession(context),
+                        icon: _adoptingSession
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(Icons.login_rounded),
+                        label: Text(
+                          ar
+                              ? 'تم اكتشاف جلسة الراوتر — اضغط للدخول المباشر للتطبيق'
+                              : 'Router session detected — Tap to open native app',
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    ),
+                  ),
               ],
             ),
     );

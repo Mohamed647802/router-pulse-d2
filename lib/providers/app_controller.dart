@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../core/storage/local_storage_service.dart';
 import '../core/utils/formatters.dart';
 import '../drivers/demo_router_driver.dart';
+import '../drivers/greenpacket_d2_driver.dart';
 import '../drivers/router_driver.dart';
 import '../drivers/router_driver_registry.dart';
 import '../models/connected_device.dart';
@@ -95,6 +96,8 @@ class AppController extends ChangeNotifier {
   List<StaticDhcpLease> get staticLeases => List.unmodifiable(_staticLeases);
   List<PortForwardRule> _portRules = [];
   List<PortForwardRule> get portRules => List.unmodifiable(_portRules);
+  bool? _routerLedEnabled;
+  bool? get routerLedEnabled => _routerLedEnabled;
 
   final List<TrafficPoint> _trafficHistory = [];
   List<TrafficPoint> get trafficHistory => List.unmodifiable(_trafficHistory);
@@ -342,6 +345,45 @@ class AppController extends ChangeNotifier {
     _quotaConfig = _quotaConfig.copyWith(dailyUsageGb: map);
   }
 
+  Future<void> adoptWebViewSession({
+    required String host,
+    required bool useHttps,
+    String? authToken,
+    String? cookie,
+  }) async {
+    final cleanHost = host
+        .trim()
+        .replaceFirst(RegExp(r'^https?://', caseSensitive: false), '')
+        .replaceAll(RegExp(r'/.*$'), '');
+    final resolvedHost = cleanHost.isEmpty ? '192.168.0.1' : cleanHost;
+    final updatedProfile = _activeProfile.copyWith(
+      host: resolvedHost,
+      useHttps: useHttps,
+      driverType: RouterDriverType.greenpacketD2,
+    );
+    await upsertProfile(updatedProfile);
+
+    final drv = RouterDriverRegistry.create(
+      profile: updatedProfile,
+      endpointOverrides: _endpointOverrides,
+    );
+    if (drv is GreenpacketD2Driver) {
+      drv.adoptAuthenticatedSession(
+        baseUrl: '${useHttps ? 'https' : 'http'}://$resolvedHost',
+        authToken: authToken,
+        cookie: cookie,
+      );
+    }
+
+    _driver = drv;
+    _sessionConflict = false;
+    _lastError = null;
+    _loading = false;
+    notifyListeners();
+    _startBackgroundPolling();
+    unawaited(refreshAll());
+  }
+
   Future<void> disconnect() async {
     _stopBackgroundPolling();
     await _driver?.logout();
@@ -351,6 +393,7 @@ class AppController extends ChangeNotifier {
     _wifiConfig = null;
     _devices = [];
     _smsInbox = [];
+    _routerLedEnabled = null;
     _trafficHistory.clear();
     _newlyDetectedDevices = [];
     _sessionConflict = false;
@@ -428,6 +471,13 @@ class AppController extends ChangeNotifier {
         if (_driver != drv) return;
         _staticLeases = netPair[0] as List<StaticDhcpLease>;
         _portRules = netPair[1] as List<PortForwardRule>;
+        notifyListeners();
+      } catch (_) {}
+
+      try {
+        final led = await drv.fetchRouterLedEnabled();
+        if (_driver != drv) return;
+        _routerLedEnabled = led;
         notifyListeners();
       } catch (_) {}
     } catch (e) {
@@ -517,6 +567,10 @@ class AppController extends ChangeNotifier {
     }
 
     _devices = enriched;
+    final onlineCount = enriched.where((d) => d.isOnline).length;
+    if (_status != null && _status!.connectedDevicesCount == 0 && onlineCount > 0) {
+      _status = _status!.copyWith(connectedDevicesCount: onlineCount);
+    }
     if (newlyFound.isNotEmpty) {
       _newlyDetectedDevices = [...newlyFound, ..._newlyDetectedDevices].take(5).toList();
       storage.saveKnownMacs(_knownMacs);
@@ -630,6 +684,14 @@ class AppController extends ChangeNotifier {
     _quotaConfig = config;
     await storage.saveQuotaConfig(config);
     notifyListeners();
+    if (isLoggedIn && _driver != null) {
+      unawaited(
+        _driver!.syncRouterQuotaPlan(
+          totalGb: config.totalPackageGb,
+          clearDay: config.cycleStartDate.day,
+        ),
+      );
+    }
   }
 
   Future<void> calibrateQuotaBaseline({required double alreadyUsedGb}) async {
@@ -756,6 +818,30 @@ class AppController extends ChangeNotifier {
     return res;
   }
 
+  Future<DriverActionResult> toggleRouterLed(bool enabled) async {
+    if (_driver == null) {
+      return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
+    }
+    final res = await _driver!.setRouterLedEnabled(enabled);
+    if (res.success) {
+      _routerLedEnabled = enabled;
+      notifyListeners();
+    }
+    return res;
+  }
+
+  Future<DriverActionResult> clearRouterTrafficCounters() async {
+    if (_driver == null) {
+      return DriverActionResult.fail('غير متصل بالراوتر', 'Not connected to router');
+    }
+    final res = await _driver!.clearTrafficStats();
+    if (res.success) {
+      await refreshLiveMetrics();
+      notifyListeners();
+    }
+    return res;
+  }
+
   Future<void> saveParentalSchedule(ParentalSchedule schedule) async {
     final idx = _parentalSchedules.indexWhere((s) => s.id == schedule.id);
     if (idx >= 0) {
@@ -777,6 +863,9 @@ class AppController extends ChangeNotifier {
     _autoReboot = cfg;
     await storage.saveAutoReboot(cfg);
     notifyListeners();
+    if (isLoggedIn && _driver != null) {
+      unawaited(_driver!.syncScheduledReboot(enabled: cfg.enabled));
+    }
   }
 
   Future<DriverActionResult> rebootRouter() async {

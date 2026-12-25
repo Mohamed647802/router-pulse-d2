@@ -97,6 +97,19 @@ abstract class RouterDriver {
 
   Future<DriverActionResult> rebootRouter();
 
+  Future<bool?> fetchRouterLedEnabled() async => null;
+  Future<DriverActionResult> setRouterLedEnabled(bool enabled) async =>
+      DriverActionResult.fail('غير مدعوم على هذا الموديل', 'Not supported on this model');
+  Future<DriverActionResult> clearTrafficStats() async =>
+      DriverActionResult.fail('غير مدعوم على هذا الموديل', 'Not supported on this model');
+  Future<DriverActionResult> syncRouterQuotaPlan({
+    required double totalGb,
+    required int clearDay,
+  }) async =>
+      DriverActionResult.ok('تم الحفظ محلياً', 'Saved locally');
+  Future<DriverActionResult> syncScheduledReboot({required bool enabled}) async =>
+      DriverActionResult.ok('تم الحفظ محلياً', 'Saved locally');
+
   /// Diagnostic endpoint probe for real firmware compatibility inspection.
   Future<List<EndpointLogEntry>> probeRouterEndpoints();
 }

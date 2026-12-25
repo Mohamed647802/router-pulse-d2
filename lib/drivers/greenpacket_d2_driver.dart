@@ -19,11 +19,7 @@ import 'telnet_router_helper.dart';
 enum _GpProtocol { webV1, ubus, luci, legacyCgi }
 
 /// Real multi-protocol HTTP/HTTPS + Optional Telnet Driver for Vodafone Greenpacket D2-220G1.
-/// Supports:
-/// - Transport auto-discovery (tries HTTPS with self-signed LAN cert first, falls back to HTTP)
-/// - Greenpacket `/web/v1/...` JSON REST API with Bearer/Authorization token & force-login conflict handling
-/// - OpenWrt `/ubus` JSON-RPC & `/cgi-bin/luci` fallback
-/// - Custom/Legacy CGI endpoints via Endpoint Inspector overrides
+/// Wired to the exact live `/web/v1/...` schemas captured from `https://192.168.0.1`.
 class GreenpacketD2Driver implements RouterDriver {
   @override
   final RouterProfile profile;
@@ -45,14 +41,10 @@ class GreenpacketD2Driver implements RouterDriver {
   bool _telnetAvailable = false;
   _GpProtocol _protocol = _GpProtocol.webV1;
 
-  // Live throughput calculation from cumulative WAN counters
-  int? _prevRxBytes;
-  int? _prevTxBytes;
+  // Live throughput calculation from CurrentRecvVolume / CurrentTreanVolume deltas
+  int? _prevCurRxBytes;
+  int? _prevCurTxBytes;
   DateTime? _prevSampleTime;
-
-  // Cached active endpoints discovered during runtime
-  String? _activeMacFilterPath;
-  String? _activeWifiConfigPath;
 
   RouterCapabilities _capabilities = const RouterCapabilities(
     macFiltering: FeatureSupport.native,
@@ -66,7 +58,7 @@ class GreenpacketD2Driver implements RouterDriver {
     portForwarding: FeatureSupport.native,
     staticDhcp: FeatureSupport.native,
     parentalSchedule: FeatureSupport.native,
-    notes: 'Probed dynamically from D2-220G1 firmware & optional Telnet bridge.',
+    notes: 'Wired to Vodafone Greenpacket D2-220G1 /web/v1/ REST API.',
   );
 
   final List<EndpointLogEntry> _logs = [];
@@ -92,13 +84,32 @@ class GreenpacketD2Driver implements RouterDriver {
           sendTimeout: const Duration(seconds: 6),
           followRedirects: true,
           validateStatus: (status) => status != null && status < 500,
-          headers: {
-            'Accept': 'application/json, text/plain, */*',
-          },
+          headers: {'Accept': 'application/json, text/plain, */*'},
         ),
       );
       configureLocalRouterDio(_dio, allowSelfSignedCert: true);
     }
+  }
+
+  /// Hands off an active browser/WebView session straight into the native driver
+  /// without triggering a duplicate-admin-session conflict.
+  void adoptAuthenticatedSession({
+    required String baseUrl,
+    String? authToken,
+    String? cookie,
+  }) {
+    final cleaned = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    if (cleaned.isNotEmpty) {
+      _setBaseUrl(cleaned);
+    }
+    if (authToken != null && authToken.trim().isNotEmpty) {
+      _authToken = authToken.trim();
+    }
+    if (cookie != null && cookie.trim().isNotEmpty) {
+      _sessionCookie = cookie.trim();
+    }
+    _protocol = _GpProtocol.webV1;
+    _authenticated = true;
   }
 
   static String _extractCleanHost(String raw) {
@@ -111,7 +122,7 @@ class GreenpacketD2Driver implements RouterDriver {
   String get activeBaseUrl => _activeBaseUrl;
 
   /// Parses human-readable Greenpacket traffic strings like `'46.744GB'`, `'512.5 MB'`,
-  /// `'800KB'`, `'1.2 TB'`, or raw byte integers/strings into exact integer bytes.
+  /// `'800KB'`, `'1.5 TB'`, or raw byte integers/strings into exact integer bytes.
   static int parseTrafficBytes(dynamic raw) {
     if (raw == null) return 0;
     if (raw is int) return raw < 0 ? 0 : raw;
@@ -156,25 +167,22 @@ class GreenpacketD2Driver implements RouterDriver {
     final str = raw.toString().trim();
     if (str.isEmpty || str == '-' || str == 'N/A') return Duration.zero;
 
-    // Pure integer seconds
     final pureSec = int.tryParse(str);
     if (pureSec != null) return Duration(seconds: pureSec < 0 ? 0 : pureSec);
 
-    // Format: 4days 19hours 6mins 12secs (or short d/h/m/s)
-    int days = 0, hours = 0, mins = 0, secs = 0;
     final dMatch = RegExp(r'(\d+)\s*(?:days?|d)\b', caseSensitive: false).firstMatch(str);
     final hMatch = RegExp(r'(\d+)\s*(?:hours?|hrs?|h)\b', caseSensitive: false).firstMatch(str);
     final mMatch = RegExp(r'(\d+)\s*(?:minutes?|mins?|m)\b', caseSensitive: false).firstMatch(str);
     final sMatch = RegExp(r'(\d+)\s*(?:seconds?|secs?|s)\b', caseSensitive: false).firstMatch(str);
     if (dMatch != null || hMatch != null || mMatch != null || sMatch != null) {
-      days = int.tryParse(dMatch?.group(1) ?? '0') ?? 0;
-      hours = int.tryParse(hMatch?.group(1) ?? '0') ?? 0;
-      mins = int.tryParse(mMatch?.group(1) ?? '0') ?? 0;
-      secs = int.tryParse(sMatch?.group(1) ?? '0') ?? 0;
-      return Duration(days: days, hours: hours, minutes: mins, seconds: secs);
+      return Duration(
+        days: int.tryParse(dMatch?.group(1) ?? '0') ?? 0,
+        hours: int.tryParse(hMatch?.group(1) ?? '0') ?? 0,
+        minutes: int.tryParse(mMatch?.group(1) ?? '0') ?? 0,
+        seconds: int.tryParse(sMatch?.group(1) ?? '0') ?? 0,
+      );
     }
 
-    // Format: HH:MM:SS or DD:HH:MM:SS
     if (str.contains(':')) {
       final parts = str.split(':').map((e) => int.tryParse(e.trim()) ?? 0).toList();
       if (parts.length == 3) {
@@ -191,6 +199,68 @@ class GreenpacketD2Driver implements RouterDriver {
     }
 
     return Duration.zero;
+  }
+
+  /// Formats band identifiers cleanly (e.g. `'3'` -> `'B3'`, `'B3'` -> `'B3'`).
+  static String _formatBand(String raw) {
+    final clean = raw.trim();
+    if (clean.isEmpty) return 'B3';
+    if (RegExp(r'^\d+$').hasMatch(clean)) return 'B$clean';
+    return clean;
+  }
+
+  /// Preserves the exact boolean representation used by the router firmware.
+  dynamic _encodeBoolLike(dynamic existing, bool target) {
+    if (existing is bool) return target;
+    if (existing is int) return target ? 1 : 0;
+    if (existing is num) return target ? 1 : 0;
+    if (existing is String) {
+      final l = existing.trim().toLowerCase();
+      if (l == 'enable' || l == 'disable') {
+        return existing[0] == existing[0].toUpperCase()
+            ? (target ? 'Enable' : 'Disable')
+            : (target ? 'enable' : 'disable');
+      }
+      if (l == 'enabled' || l == 'disabled') {
+        return existing[0] == existing[0].toUpperCase()
+            ? (target ? 'Enabled' : 'Disabled')
+            : (target ? 'enabled' : 'disabled');
+      }
+      if (l == 'on' || l == 'off') {
+        return existing[0] == existing[0].toUpperCase()
+            ? (target ? 'On' : 'Off')
+            : (target ? 'on' : 'off');
+      }
+      if (l == 'true' || l == 'false') {
+        return target ? 'true' : 'false';
+      }
+      if (l == '1' || l == '0') {
+        return target ? '1' : '0';
+      }
+    }
+    return target ? 1 : 0;
+  }
+
+  bool _isApiSuccess(Response<dynamic> res) {
+    final status = res.statusCode ?? 0;
+    if (status < 200 || status >= 300) return false;
+    final decoded = _tryDecodeJson(res.data);
+    if (decoded is Map && decoded.containsKey('code')) {
+      final code = int.tryParse(decoded['code']?.toString() ?? '');
+      return code == 200;
+    }
+    return true;
+  }
+
+  String _extractApiError(Response<dynamic> res) {
+    final decoded = _tryDecodeJson(res.data);
+    if (decoded is Map) {
+      final msg = decoded['msg']?.toString() ?? decoded['message']?.toString() ?? '';
+      final code = decoded['code']?.toString() ?? '';
+      if (msg.isNotEmpty) return '$msg${code.isNotEmpty ? " (code $code)" : ""}';
+      if (code.isNotEmpty) return 'code $code';
+    }
+    return 'HTTP ${res.statusCode ?? "?"}';
   }
 
   @override
@@ -225,9 +295,7 @@ class GreenpacketD2Driver implements RouterDriver {
         snippet: snippet.length > 260 ? '${snippet.substring(0, 260)}...' : snippet,
       ),
     );
-    if (_logs.length > 120) {
-      _logs.removeLast();
-    }
+    if (_logs.length > 120) _logs.removeLast();
   }
 
   void _setBaseUrl(String baseUrl) {
@@ -267,24 +335,21 @@ class GreenpacketD2Driver implements RouterDriver {
       }
       _sessionCookie = merged.entries.map((e) => '${e.key}=${e.value}').join('; ');
     }
-    final tokenHeader = res.headers.value('authorization') ??
-        res.headers.value('x-csrf-token') ??
+    final authHdr = res.headers.value('authorization');
+    if (authHdr != null && authHdr.isNotEmpty) {
+      _authToken = authHdr;
+    }
+    final csrfHdr = res.headers.value('x-csrf-token') ??
         res.headers.value('__requestverificationtoken');
-    if (tokenHeader != null && tokenHeader.isNotEmpty) {
-      if (res.headers.value('authorization') != null) {
-        _authToken = tokenHeader;
-      } else {
-        _csrfToken = tokenHeader;
-      }
+    if (csrfHdr != null && csrfHdr.isNotEmpty) {
+      _csrfToken = csrfHdr;
     }
   }
 
   Future<String> _discoverTransportBaseUrl() async {
     if (_customDioProvided) return _activeBaseUrl;
     final cleanHost = _extractCleanHost(profile.host);
-    final candidates = ['https://$cleanHost', 'http://$cleanHost'];
-
-    for (final base in candidates) {
+    for (final base in ['https://$cleanHost', 'http://$cleanHost']) {
       final sw = Stopwatch()..start();
       try {
         final res = await _dio.get<dynamic>(
@@ -308,8 +373,6 @@ class GreenpacketD2Driver implements RouterDriver {
           success: status >= 200 && status < 400,
           snippet: location.isNotEmpty ? 'Redirect -> $location' : (res.data?.toString() ?? ''),
         );
-
-        // If HTTP redirects to HTTPS, immediately adopt HTTPS
         if (base.startsWith('http://') &&
             (status == 301 || status == 302 || status == 307 || status == 308) &&
             location.toLowerCase().startsWith('https://')) {
@@ -360,15 +423,14 @@ class GreenpacketD2Driver implements RouterDriver {
       );
       sw.stop();
       _captureSessionHeaders(response);
-      final bodyStr = response.data?.toString() ?? '';
-      final ok = (response.statusCode ?? 0) >= 200 && (response.statusCode ?? 0) < 400;
+      final ok = _isApiSuccess(response);
       _recordLog(
         method: method,
         path: fullUrl,
         statusCode: response.statusCode,
         durationMs: sw.elapsedMilliseconds,
         success: ok,
-        snippet: bodyStr,
+        snippet: response.data?.toString() ?? '',
       );
 
       if (retryOnAuthFailure &&
@@ -450,7 +512,6 @@ class GreenpacketD2Driver implements RouterDriver {
     }
     if (raw is String) {
       final trimmed = raw.trim();
-      // Ignore raw HTML pages so they are never mistaken for data maps
       if (trimmed.toLowerCase().contains('<html') ||
           trimmed.toLowerCase().contains('<!doctype')) {
         return {};
@@ -483,11 +544,7 @@ class GreenpacketD2Driver implements RouterDriver {
     return fallback;
   }
 
-  double _doubleVal(
-    Map<String, dynamic> m,
-    List<String> keys, {
-    double fallback = 0.0,
-  }) {
+  double _doubleVal(Map<String, dynamic> m, List<String> keys, {double fallback = 0.0}) {
     for (final k in keys) {
       final v = m[k];
       if (v is num) return v.toDouble();
@@ -500,11 +557,7 @@ class GreenpacketD2Driver implements RouterDriver {
     return fallback;
   }
 
-  String _strVal(
-    Map<String, dynamic> m,
-    List<String> keys, {
-    String fallback = '',
-  }) {
+  String _strVal(Map<String, dynamic> m, List<String> keys, {String fallback = ''}) {
     for (final k in keys) {
       final v = m[k];
       if (v != null && v.toString().trim().isNotEmpty && v.toString().trim() != '-') {
@@ -521,10 +574,12 @@ class GreenpacketD2Driver implements RouterDriver {
       if (v is num) return v != 0;
       if (v is String) {
         final l = v.trim().toLowerCase();
-        if (['1', 'true', 'enable', 'enabled', 'on', 'yes', 'connected'].contains(l)) {
+        if (['1', 'true', 'enable', 'enabled', 'on', 'yes', 'connected', 'up', 'ready']
+            .contains(l)) {
           return true;
         }
-        if (['0', 'false', 'disable', 'disabled', 'off', 'no', 'disconnected'].contains(l)) {
+        if (['0', 'false', 'disable', 'disabled', 'off', 'no', 'disconnected', 'down']
+            .contains(l)) {
           return false;
         }
       }
@@ -557,10 +612,8 @@ class GreenpacketD2Driver implements RouterDriver {
     _authenticated = false;
 
     try {
-      // 1) Auto-discover HTTPS vs HTTP (always prefers HTTPS first for Greenpacket)
       await _discoverTransportBaseUrl();
 
-      // 2) If user did NOT set a custom login override, try Greenpacket `/web/v1/` JSON API first
       final hasCustomLogin = _endpointOverrides.containsKey('login') &&
           _endpointOverrides['login']!.trim().isNotEmpty;
 
@@ -571,39 +624,28 @@ class GreenpacketD2Driver implements RouterDriver {
           forceLogin: forceLogin,
         );
         if (webV1Result != null) {
-          if (webV1Result.success) {
-            await _detectRuntimeCapabilities();
-          }
+          if (webV1Result.success) await _detectRuntimeCapabilities();
           return webV1Result;
         }
       }
 
-      // 3) Fallback: OpenWrt `/ubus` JSON-RPC (only when /web/v1/ returned 404/405/non-JSON)
       final ubusResult = await _tryUbusLogin(username: username, password: password);
       if (ubusResult != null) {
-        if (ubusResult.success) {
-          await _detectRuntimeCapabilities();
-        }
+        if (ubusResult.success) await _detectRuntimeCapabilities();
         return ubusResult;
       }
 
-      // 4) Fallback: OpenWrt LuCI `/cgi-bin/luci`
       final luciResult = await _tryLuciLogin(username: username, password: password);
       if (luciResult != null) {
-        if (luciResult.success) {
-          await _detectRuntimeCapabilities();
-        }
+        if (luciResult.success) await _detectRuntimeCapabilities();
         return luciResult;
       }
 
-      // 5) Fallback: Custom / Legacy CGI endpoint (strict validation — never accept HTML 200!)
       final legacyResult = await _tryLegacyCgiLogin(
         username: username,
         password: password,
       );
-      if (legacyResult.success) {
-        await _detectRuntimeCapabilities();
-      }
+      if (legacyResult.success) await _detectRuntimeCapabilities();
       return legacyResult;
     } on DioException catch (e) {
       _authenticated = false;
@@ -620,9 +662,6 @@ class GreenpacketD2Driver implements RouterDriver {
     }
   }
 
-  /// Returns a [DriverActionResult] if the router responded with a valid Greenpacket `/web/v1/`
-  /// JSON envelope (so wrong-password errors return immediately without trying other endpoints).
-  /// Returns `null` only if the endpoint returned 404/405 or non-JSON (not a `/web/v1/` router).
   Future<DriverActionResult?> _tryWebV1Login({
     required String username,
     required String password,
@@ -647,7 +686,6 @@ class GreenpacketD2Driver implements RouterDriver {
         retryOnAuthFailure: false,
       );
     } on DioException catch (e) {
-      // If connection totally failed over HTTPS, caller handles fallback/error
       if (e.type == DioExceptionType.connectionError ||
           e.type == DioExceptionType.connectionTimeout) {
         rethrow;
@@ -655,7 +693,6 @@ class GreenpacketD2Driver implements RouterDriver {
       return null;
     }
 
-    // Handle redirect to HTTPS on POST
     if ((res.statusCode == 301 ||
             res.statusCode == 302 ||
             res.statusCode == 307 ||
@@ -676,12 +713,8 @@ class GreenpacketD2Driver implements RouterDriver {
     }
 
     if (res.statusCode == 404 || res.statusCode == 405) return null;
-
     final decoded = _tryDecodeJson(res.data);
-    if (decoded is! Map) {
-      // Not a JSON `/web/v1/` endpoint (e.g., returned HTML page)
-      return null;
-    }
+    if (decoded is! Map) return null;
 
     final envelope = decoded.map((k, v) => MapEntry(k.toString(), v));
     final code = int.tryParse(envelope['code']?.toString() ?? '');
@@ -701,10 +734,8 @@ class GreenpacketD2Driver implements RouterDriver {
       );
     }
 
-    // Active admin session conflict
     if (_isConflictResponse(code, msg)) {
       if (forceLogin) {
-        // Retry dedicated force-login endpoint if firmware exposes it
         try {
           final forceRes = await _request(
             'POST',
@@ -739,7 +770,6 @@ class GreenpacketD2Driver implements RouterDriver {
       );
     }
 
-    // Lockout Guard: valid Greenpacket JSON envelope returned a real auth error — stop immediately!
     final reason = msg.isNotEmpty ? msg : 'HTTP ${res.statusCode} / code ${code ?? "?"}';
     return DriverActionResult.fail(
       'رفض الراوتر تسجيل الدخول: $reason — تحقق من اسم المستخدم وكلمة المرور.',
@@ -870,7 +900,6 @@ class GreenpacketD2Driver implements RouterDriver {
             code == 200;
       }
 
-      // Strict check: NEVER treat plain 200 HTML login page or unauthenticated redirect as success
       if (explicitJsonOk || (hasNewCookie && (res.statusCode == 200 || res.statusCode == 302))) {
         _protocol = _GpProtocol.legacyCgi;
         _authenticated = true;
@@ -881,23 +910,25 @@ class GreenpacketD2Driver implements RouterDriver {
       }
 
       return DriverActionResult.fail(
-        'لم يتطابق بروتوكول تسجيل الدخول لنسخة سوفتوير راوترك على $_activeBaseUrl. افتح "فحص مسارات الراوتر" أو "فتح صفحة الراوتر والتقاط الـ API" لمعرفة الرابط الدقيق وإرساله لنا.',
-        'Could not match the login API on $_activeBaseUrl. Use "API Probe" or "Open Router Page & Capture API" to inspect your exact firmware endpoints.',
+        'لم يتطابق بروتوكول تسجيل الدخول لنسخة سوفتوير راوترك على $_activeBaseUrl. افتح "فتح الصفحة والتقاط API" لتسجيل الدخول مباشرة داخل التطبيق.',
+        'Could not match login API on $_activeBaseUrl. Use "Open & Capture API" to log in directly inside the app.',
       );
     } on DioException catch (e) {
       return DriverActionResult.fail(
-        'تعذر الاتصال بمسار الدخول على $_activeBaseUrl (${e.message ?? e.type.name}). استخدم فحص المسارات أو المتصفح المدمج.',
-        'Failed to reach login endpoint on $_activeBaseUrl (${e.message ?? e.type.name}). Try API Probe or Embedded WebView.',
+        'تعذر الاتصال بمسار الدخول على $_activeBaseUrl (${e.message ?? e.type.name}).',
+        'Failed to reach login endpoint on $_activeBaseUrl (${e.message ?? e.type.name}).',
       );
     }
   }
 
   Future<Map<String, dynamic>> _softGetMap(String path) async {
     try {
-      final res = await _request('GET', path, receiveTimeout: const Duration(seconds: 5));
-      if (res.statusCode == 200) {
-        return _parseMap(res.data);
-      }
+      final res = await _request(
+        'GET',
+        path,
+        receiveTimeout: const Duration(seconds: 5),
+      );
+      if (res.statusCode == 200) return _parseMap(res.data);
     } catch (_) {}
     return {};
   }
@@ -907,7 +938,7 @@ class GreenpacketD2Driver implements RouterDriver {
     try {
       final q = await _request('GET', endpoints['qos_limit'], retryOnAuthFailure: false);
       final body = q.data?.toString().toLowerCase() ?? '';
-      nativeQos = q.statusCode == 200 &&
+      nativeQos = _isApiSuccess(q) &&
           !body.contains('not found') &&
           !body.contains('<html') &&
           body.isNotEmpty;
@@ -984,7 +1015,7 @@ class GreenpacketD2Driver implements RouterDriver {
         return res.statusCode == 200;
       }
       final res = await _request('GET', endpoints['keepalive']);
-      return res.statusCode == 200;
+      return _isApiSuccess(res);
     } catch (_) {
       return false;
     }
@@ -992,219 +1023,214 @@ class GreenpacketD2Driver implements RouterDriver {
 
   @override
   Future<RouterStatus> fetchStatus() async {
-    // Soft sequential fetches so embedded D2-220G1 web servers aren't choked
+    // Exact captured D2-220G1 endpoints (sequential soft fetches)
     final dev = await _softGetMap(endpoints['device_info']);
     final wan = await _softGetMap(endpoints['wan_info']);
+    final wanStatus = await _softGetMap(endpoints['wan_status']);
     final internet = await _softGetMap(endpoints['internet_info']);
+    final wireless = await _softGetMap(endpoints['wireless_info']);
     final traffic = await _softGetMap(endpoints['wan_traffic']);
+    final dns = await _softGetMap(endpoints['dns_config']);
+    final upnp = await _softGetMap(endpoints['upnp']);
     final smsInfo = await _softGetMap(endpoints['sms_info']);
 
-    final merged = <String, dynamic>{
-      ...dev,
-      ...wan,
-      ...internet,
-      ...traffic,
-      ...smsInfo,
-    };
+    // Traffic: handle Greenpacket's exact `MonthlyTreanDataUsage` / `TotalTreanDataUsage` / `CurrentTreanVolume`
+    final rxBytes = parseTrafficBytes(
+      traffic['MonthlyRecvDataUsage'] ??
+          traffic['TotalRecvDataUsage'] ??
+          traffic['CurrentRecvVolume'] ??
+          traffic['rx_bytes'],
+    );
+    final txBytes = parseTrafficBytes(
+      traffic['MonthlyTreanDataUsage'] ??
+          traffic['TotalTreanDataUsage'] ??
+          traffic['CurrentTreanVolume'] ??
+          traffic['tx_bytes'],
+    );
 
-    // Parse traffic strings like '46.744GB' accurately (never strip units!)
-    int rxBytes = 0;
-    int txBytes = 0;
-    final totalTrafficRaw = traffic['TotalDataUsage'] ??
-        traffic['MonthlyDataUsage'] ??
-        traffic['CurrentVolume'] ??
-        merged['total_bytes'];
-    final hasSeparateRxTx = merged.containsKey('wan_rx_bytes') ||
-        merged.containsKey('rx_bytes') ||
-        merged.containsKey('DownBytes') ||
-        merged.containsKey('RxBytes') ||
-        merged.containsKey('TotalRx');
-    if (hasSeparateRxTx) {
-      rxBytes = parseTrafficBytes(
-        merged['wan_rx_bytes'] ??
-            merged['rx_bytes'] ??
-            merged['DownBytes'] ??
-            merged['RxBytes'] ??
-            merged['TotalRx'],
-      );
-      txBytes = parseTrafficBytes(
-        merged['wan_tx_bytes'] ??
-            merged['tx_bytes'] ??
-            merged['UpBytes'] ??
-            merged['TxBytes'] ??
-            merged['TotalTx'],
-      );
-    } else if (totalTrafficRaw != null) {
-      final totalBytes = parseTrafficBytes(totalTrafficRaw);
-      rxBytes = totalBytes;
-      txBytes = 0;
-    }
+    // Live throughput delta computed from CurrentRecvVolume / CurrentTreanVolume
+    final curRxBytes = parseTrafficBytes(
+      traffic['CurrentRecvVolume'] ?? traffic['MonthlyRecvDataUsage'] ?? rxBytes,
+    );
+    final curTxBytes = parseTrafficBytes(
+      traffic['CurrentTreanVolume'] ?? traffic['MonthlyTreanDataUsage'] ?? txBytes,
+    );
 
-    // Compute live throughput deltas if instantaneous speed is absent
-    double rxMbps = _doubleVal(merged, ['rx_rate_mbps', 'down_speed', 'rx_speed', 'DlRate']);
-    double txMbps = _doubleVal(merged, ['tx_rate_mbps', 'up_speed', 'tx_speed', 'UlRate']);
+    double rxMbps = 0.0;
+    double txMbps = 0.0;
     final now = DateTime.now();
-    if (rxMbps == 0 && txMbps == 0 && _prevSampleTime != null) {
+    if (_prevSampleTime != null) {
       final dt = now.difference(_prevSampleTime!).inMilliseconds / 1000.0;
-      if (dt >= 1.0 && _prevRxBytes != null && rxBytes >= _prevRxBytes!) {
-        rxMbps = ((rxBytes - _prevRxBytes!) * 8) / (dt * 1000000);
-      }
-      if (dt >= 1.0 && _prevTxBytes != null && txBytes >= _prevTxBytes!) {
-        txMbps = ((txBytes - _prevTxBytes!) * 8) / (dt * 1000000);
+      if (dt >= 1.0) {
+        if (_prevCurRxBytes != null && curRxBytes >= _prevCurRxBytes!) {
+          rxMbps = ((curRxBytes - _prevCurRxBytes!) * 8) / (dt * 1000000);
+        }
+        if (_prevCurTxBytes != null && curTxBytes >= _prevCurTxBytes!) {
+          txMbps = ((curTxBytes - _prevCurTxBytes!) * 8) / (dt * 1000000);
+        }
       }
     }
-    _prevRxBytes = rxBytes;
-    _prevTxBytes = txBytes;
+    _prevCurRxBytes = curRxBytes;
+    _prevCurTxBytes = curTxBytes;
     _prevSampleTime = now;
 
-    final uptimeRaw = dev['RunningTime'] ??
-        wan['ConnectionUptime'] ??
-        merged['uptime'] ??
-        merged['sys_uptime'] ??
-        merged['wan_uptime'];
+    // Uptime: strictly prefer wan.ConnectionUptimeSec (>0) -> wan.ConnectionUptime -> dev.RunningTime
+    final uptimeSec = _intVal(wan, ['ConnectionUptimeSec']);
+    final uptime = uptimeSec > 0
+        ? Duration(seconds: uptimeSec)
+        : parseUptimeDuration(
+            wan['ConnectionUptime'] ?? dev['RunningTime'] ?? wan['TotalConnectionUptimeSec'],
+          );
 
-    final statusStr = _strVal(
-      merged,
-      ['Status', 'wan_status', 'internet_status', 'ConnectStatus', 'status'],
+    // WAN IP strictly from waninfo (NEVER overwrite with deviceinfo LAN IpAddress!)
+    final wanIp = _strVal(wan, ['IpAddress', 'Ipv4'], fallback: '—');
+
+    // Online & mobile data status
+    final connText = _strVal(
+      {
+        ...wanStatus,
+        ...internet,
+      },
+      ['ConnectionStatus', 'WanStatus', 'Status'],
       fallback: 'Connected',
     ).toLowerCase();
+    final isOnline =
+        !connText.contains('disconnect') && connText != 'offline' && connText != '0';
+    final mobileDataEnabled = wireless.containsKey('DataChannelStatus')
+        ? _boolVal(wireless, ['DataChannelStatus'], fallback: isOnline)
+        : isOnline;
+
+    // DNS strictly from dns/configinfo, fallback wan.DnsServer
+    String dns1 = _strVal(dns, ['PrimaryDns', 'Dns1']);
+    String dns2 = _strVal(dns, ['SecondaryDns', 'Dns2']);
+    if (dns1.isEmpty) {
+      final wanDns = _strVal(wan, ['DnsServer']);
+      if (wanDns.isNotEmpty) {
+        final parts = wanDns
+            .split(RegExp(r'[,;\s]+'))
+            .where((e) => e.trim().isNotEmpty)
+            .toList();
+        if (parts.isNotEmpty) dns1 = parts.first;
+        if (parts.length > 1) dns2 = parts[1];
+      }
+    }
 
     return RouterStatus(
-      isOnline: !statusStr.contains('disconnect') && statusStr != 'offline' && statusStr != '0',
+      isOnline: isOnline,
       modelName: _strVal(
-        merged,
-        ['ProductName', 'ModelName', 'model', 'device_name', 'product_name'],
+        dev,
+        ['ProductModel', 'ProductName', 'ModelName'],
         fallback: 'Vodafone D2-220G1',
       ),
       firmwareVersion: _strVal(
-        merged,
-        ['SoftwareVersion', 'FirmwareVersion', 'fw_version', 'firmware', 'sw_version'],
+        dev,
+        ['SoftwareVersion', 'FirmwareVersion'],
         fallback: 'GP-D2-220G1',
       ),
-      serialNumber: _strVal(
-        merged,
-        ['SerialNumber', 'SN', 'sn', 'serial_number'],
-        fallback: 'N/A',
-      ),
-      wanIp: _strVal(
-        merged,
-        ['IpAddress', 'Ipv4', 'wan_ip', 'ip_address', 'lte_ip'],
-        fallback: '—',
-      ),
-      gatewayIp: _extractCleanHost(profile.host),
-      uptime: parseUptimeDuration(uptimeRaw),
+      serialNumber: _strVal(dev, ['SerialNumber', 'SN'], fallback: 'N/A'),
+      wanIp: wanIp,
+      gatewayIp: _strVal(dev, ['IpAddress'], fallback: _extractCleanHost(profile.host)),
+      uptime: uptime,
       rxSpeedMbps: double.parse(rxMbps.toStringAsFixed(2)),
       txSpeedMbps: double.parse(txMbps.toStringAsFixed(2)),
       totalRxBytes: rxBytes,
       totalTxBytes: txBytes,
-      operatorName: _strVal(
-        merged,
-        ['Operator', 'OperatorName', 'operator', 'plmn_name', 'isp'],
-        fallback: 'Vodafone EG',
-      ),
-      networkType: _strVal(
-        merged,
-        ['WorkMode', 'NetworkType', 'network_type', 'rat', 'sysmode'],
-        fallback: '4G LTE',
-      ),
-      simStatus: _strVal(
-        merged,
-        ['SimStatus', 'sim_status', 'sim_state'],
-        fallback: 'Ready',
-      ),
-      imei: _strVal(merged, ['IMEI', 'Imei', 'imei'], fallback: '—'),
-      mobileDataEnabled: _boolVal(
-        merged,
-        ['MobileData', 'DataEnable', 'mobile_data', 'lte_enable'],
-        fallback: true,
-      ),
-      connectedDevicesCount: _intVal(
-        merged,
-        ['OnlineNum', 'client_count', 'connected_clients'],
-      ),
-      unreadSmsCount: _intVal(
-        smsInfo,
-        ['UnreadMsgNum', 'sms_unread', 'unread_sms'],
-      ),
-      primaryDns: _strVal(
-        merged,
-        ['PrimaryDns', 'Dns1', 'dns1', 'primary_dns'],
-        fallback: '1.1.1.1',
-      ),
-      secondaryDns: _strVal(
-        merged,
-        ['SecondaryDns', 'Dns2', 'dns2', 'secondary_dns'],
-        fallback: '1.0.0.1',
-      ),
-      upnpEnabled: _boolVal(merged, ['UPnPEnable', 'upnp', 'upnp_enable']),
+      operatorName: _strVal(internet, ['Operator', 'OperatorName'], fallback: 'Vodafone EG'),
+      networkType: _strVal(internet, ['WorkMode', 'NetworkType'], fallback: '4G LTE'),
+      simStatus: _strVal(wireless, ['SimCardStatus', 'SimStatus'], fallback: 'Ready'),
+      imei: _strVal(dev, ['IMEI', 'Imei'], fallback: '—'),
+      mobileDataEnabled: mobileDataEnabled,
+      connectedDevicesCount: 0,
+      unreadSmsCount: _intVal(smsInfo, ['UnreadMsgNum', 'unread_sms']),
+      primaryDns: dns1.isNotEmpty ? dns1 : '1.1.1.1',
+      secondaryDns: dns2.isNotEmpty ? dns2 : '1.0.0.1',
+      upnpEnabled: _boolVal(upnp, ['UPnPServiceEnable', 'UPnPEnable', 'upnp']),
     );
   }
 
   @override
   Future<LteSignalInfo> fetchLteSignal() async {
-    var m = await _softGetMap(endpoints['lte_signal']);
-    // Unwrap Item4G if Greenpacket engineer mode wraps LTE inside Item4G / Item5G
-    if (m['Item4G'] is Map) {
-      final item4g = (m['Item4G'] as Map).map((k, v) => MapEntry(k.toString(), v));
-      m = {...m, ...item4g};
-    }
-
-    if (m.isEmpty) {
-      final cells = await _softGetMap(endpoints['radio_cells']);
-      if (cells['Items'] is List && (cells['Items'] as List).isNotEmpty) {
-        final items = cells['Items'] as List;
-        // Prefer LTE/4G item if available
-        Map<String, dynamic>? picked;
-        for (final it in items) {
-          if (it is Map) {
-            final im = it.map((k, v) => MapEntry(k.toString(), v));
-            picked ??= im;
-            if (im['Rat']?.toString().toUpperCase().contains('LTE') == true ||
-                im['NetworkType']?.toString().contains('4G') == true) {
-              picked = im;
-              break;
-            }
-          }
-        }
-        if (picked != null) m = picked;
-      } else {
-        m = cells;
-      }
-    }
-
+    // Primary D2-220G1 source: /web/v1/dashboard/internetinfo
+    final internet = await _softGetMap(endpoints['internet_info']);
+    final ca = await _softGetMap(endpoints['radio_ca']);
     final modeMap = await _softGetMap(endpoints['network_mode']);
     final apnMap = await _softGetMap(endpoints['apn_config']);
-    Map<String, dynamic> apnItem = apnMap;
-    if (apnMap['Items'] is List && (apnMap['Items'] as List).isNotEmpty) {
-      final first = (apnMap['Items'] as List).first;
-      if (first is Map) {
-        apnItem = first.map((k, v) => MapEntry(k.toString(), v));
+    final apnStatus = await _softGetMap(endpoints['apn_status']);
+
+    var eng = <String, dynamic>{};
+    if (internet.isEmpty || (!internet.containsKey('RSRP') && !internet.containsKey('rsrp'))) {
+      final rawEng = await _softGetMap(endpoints['lte_engineer']);
+      if (rawEng['Item4G'] is Map) {
+        eng = (rawEng['Item4G'] as Map).map((k, v) => MapEntry(k.toString(), v));
+      } else {
+        eng = rawEng;
       }
     }
 
+    final m = {...eng, ...internet};
+
+    Map<String, dynamic> caItem = {};
+    if (ca['Items'] is List && (ca['Items'] as List).isNotEmpty) {
+      final first = (ca['Items'] as List).first;
+      if (first is Map) {
+        caItem = first.map((k, v) => MapEntry(k.toString(), v));
+      }
+    }
+
+    Map<String, dynamic> apnItem = {};
+    for (final src in [apnMap, apnStatus]) {
+      if (src['Items'] is List && (src['Items'] as List).isNotEmpty) {
+        final first = (src['Items'] as List).first;
+        if (first is Map) {
+          apnItem = {...first.map((k, v) => MapEntry(k.toString(), v)), ...apnItem};
+        }
+      }
+    }
+
+    final rsrp = _intVal(m, ['RSRP', 'rsrp'], fallback: -90);
+    final rawRssi = m['RSSI'] ?? m['rssi'];
+    final rssi = rawRssi != null
+        ? _intVal(m, ['RSSI', 'rssi'])
+        : (rsrp + 22).clamp(-105, -45);
+
+    final rawBand = _strVal(
+      {...caItem, ...m},
+      ['Band', 'BAND', 'band'],
+      fallback: '3',
+    );
+
+    final prefModeRaw = _strVal(modeMap, ['PreferredMode', 'network_mode'], fallback: 'Auto');
+    final normMode = prefModeRaw.toUpperCase().contains('LTE') ||
+            prefModeRaw.toUpperCase().contains('4G')
+        ? '4G_ONLY'
+        : (prefModeRaw.toUpperCase().contains('3G') ||
+                prefModeRaw.toUpperCase().contains('WCDMA')
+            ? '3G_ONLY'
+            : 'AUTO');
+
     return LteSignalInfo(
-      rsrp: _intVal(m, ['RSRP', 'rsrp', 'lte_rsrp'], fallback: -90),
-      rsrq: _intVal(m, ['RSRQ', 'rsrq', 'lte_rsrq'], fallback: -11),
-      sinr: _doubleVal(m, ['SINR', 'sinr', 'snr', 'lte_sinr'], fallback: 12.0),
-      rssi: _intVal(m, ['RSSI', 'rssi', 'lte_rssi'], fallback: -68),
-      cellId: _strVal(m, ['ECellId', 'CellId', 'CELL_ID', 'cell_id', 'cellid', 'eci'], fallback: '—'),
-      pci: _strVal(m, ['PCI', 'pci', 'phy_cell_id'], fallback: '—'),
-      currentBand: _strVal(m, ['BAND', 'Band', 'band', 'lte_band'], fallback: 'B3'),
-      earfcn: _strVal(m, ['DL_FREQ', 'EARFCN', 'earfcn', 'dl_earfcn'], fallback: '—'),
-      networkMode: _strVal(
-        modeMap,
-        ['PreferredMode', 'network_mode', 'prefer_mode'],
-        fallback: _strVal(m, ['network_mode', 'prefer_mode'], fallback: 'AUTO'),
+      rsrp: rsrp,
+      rsrq: _intVal(m, ['RSRQ', 'rsrq'], fallback: -11),
+      sinr: _doubleVal(m, ['SINR', 'sinr', 'snr'], fallback: 12.0),
+      rssi: rssi,
+      cellId: _strVal(m, ['ECellId', 'CellId', 'CELL_ID', 'cell_id'], fallback: '—'),
+      pci: _strVal({...caItem, ...m}, ['PCI', 'pci', 'phy_cell_id'], fallback: '—'),
+      currentBand: _formatBand(rawBand),
+      earfcn: _strVal(
+        {...caItem, ...m},
+        ['DL_FREQ', 'EARFCN', 'Earfcn', 'earfcn'],
+        fallback: '—',
       ),
+      networkMode: normMode,
       apnName: _strVal(
         apnItem,
-        ['ApnName', 'APN', 'apn', 'apn_name'],
+        ['ApnName', 'APN', 'apn', 'ProfileName'],
         fallback: 'internet.vodafone.net',
       ),
       apnUsername: _strVal(apnItem, ['Username', 'UserName', 'apn_user'], fallback: 'internet'),
       apnProtocol: _strVal(
         apnItem,
-        ['IpType', 'PdpType', 'apn_proto', 'pdp_type'],
+        ['IpType', 'PdpType', 'PdpAddrType', 'apn_proto'],
         fallback: 'IPv4v6',
       ),
       roamingEnabled: _boolVal(m, ['Roaming', 'roaming']),
@@ -1213,23 +1239,40 @@ class GreenpacketD2Driver implements RouterDriver {
 
   @override
   Future<List<ConnectedDevice>> fetchConnectedDevices() async {
-    final m = await _softGetMap(endpoints['devices']);
-    final blocked = (await fetchBlockedMacs())
-        .map(Formatters.normalizeMac)
-        .toSet();
+    final hosts = await _softGetMap(endpoints['devices']);
+    final wifiLan = await _softGetMap(endpoints['wifi_lan_status']);
+    final blocked = (await fetchBlockedMacs()).map(Formatters.normalizeMac).toSet();
+
+    // Index Wi-Fi details from wifiaplanstatus.DeviceList by normalized MAC
+    final wifiByMac = <String, Map<String, dynamic>>{};
+    if (wifiLan['DeviceList'] is List) {
+      for (final item in (wifiLan['DeviceList'] as List)) {
+        if (item is! Map) continue;
+        final wm = item.map((k, v) => MapEntry(k.toString(), v));
+        final mac = Formatters.normalizeMac(
+          _strVal(wm, ['MacAddress', 'MACAddress', 'Mac', 'mac']),
+        );
+        if (mac.isNotEmpty) wifiByMac[mac] = wm;
+      }
+    }
 
     final devices = <ConnectedDevice>[];
+    final seenMacs = <String>{};
     bool hasPerClientTraffic = false;
 
     void parseList(dynamic rawList, bool defaultOnline) {
       if (rawList is! List) return;
       for (final item in rawList) {
         if (item is! Map) continue;
-        final map = item.map((k, v) => MapEntry(k.toString(), v));
+        final rawMap = item.map((k, v) => MapEntry(k.toString(), v));
         final mac = Formatters.normalizeMac(
-          _strVal(map, ['MacAddress', 'MACAddress', 'mac', 'mac_addr']),
+          _strVal(rawMap, ['MacAddress', 'MACAddress', 'Mac', 'mac', 'mac_addr']),
         );
-        if (mac.isEmpty) continue;
+        if (mac.isEmpty || seenMacs.contains(mac)) continue;
+        seenMacs.add(mac);
+
+        final wifiMeta = wifiByMac[mac] ?? const {};
+        final map = {...wifiMeta, ...rawMap};
 
         final hasRx = map.containsKey('rx_bytes') || map.containsKey('RxBytes');
         final hasTx = map.containsKey('tx_bytes') || map.containsKey('TxBytes');
@@ -1242,25 +1285,21 @@ class GreenpacketD2Driver implements RouterDriver {
             mac: mac,
             ip: _strVal(
               map,
-              ['IpAddress', 'IPAddress', 'Ipv4', 'ip', 'ip_addr'],
+              ['IpAddress', 'IPAddress', 'Ipv4', 'Ip', 'ip', 'ip_addr'],
               fallback: '—',
             ),
             hostname: _strVal(
               map,
-              ['HostName', 'Hostname', 'DeviceName', 'hostname', 'name'],
+              ['HostName', 'Hostname', 'DeviceName', 'Name', 'hostname', 'name'],
               fallback: 'Device',
             ),
             connectionType: _strVal(
               map,
-              ['InterfaceType', 'AccessType', 'interface', 'band', 'conn_type'],
+              ['InterfaceType', 'AccessType', 'Interface', 'Band', 'interface', 'band'],
               fallback: 'Wi-Fi',
             ),
-            signalDbm: _intVal(map, ['RSSI', 'Rssi', 'rssi', 'signal'], fallback: -60),
-            isOnline: map.containsKey('active') ||
-                    map.containsKey('online') ||
-                    map.containsKey('status')
-                ? _boolVal(map, ['active', 'online', 'status'], fallback: defaultOnline)
-                : defaultOnline,
+            signalDbm: _intVal(map, ['RSSI', 'Rssi', 'Signal', 'rssi', 'signal'], fallback: -60),
+            isOnline: defaultOnline,
             isBlocked: blocked.contains(mac),
             rxBytes: rx,
             txBytes: tx,
@@ -1272,119 +1311,157 @@ class GreenpacketD2Driver implements RouterDriver {
       }
     }
 
-    if (m.containsKey('OnlineItems') || m.containsKey('OfflineItems')) {
-      parseList(m['OnlineItems'], true);
-      parseList(m['OfflineItems'], false);
+    if (hosts.containsKey('OnlineItems') || hosts.containsKey('OfflineItems')) {
+      parseList(hosts['OnlineItems'], true);
+      parseList(hosts['OfflineItems'], false);
     } else {
-      parseList(m['devices'] ?? m['clients'] ?? m['items'] ?? m['Items'] ?? m['dhcp_list'], true);
+      parseList(hosts['devices'] ?? hosts['clients'] ?? hosts['Items'] ?? hosts['items'], true);
+    }
+
+    // Synthesize entries for any blocked MAC not currently listed in hostsinfo
+    for (final bMac in blocked) {
+      if (!seenMacs.contains(bMac)) {
+        devices.add(
+          ConnectedDevice(
+            mac: bMac,
+            ip: '—',
+            hostname: 'Blocked Device',
+            connectionType: 'Blocked',
+            isOnline: false,
+            isBlocked: true,
+          ),
+        );
+      }
     }
 
     if (hasPerClientTraffic) {
-      _capabilities = _capabilities.copyWith(
-        perDeviceTraffic: FeatureSupport.native,
-      );
+      _capabilities = _capabilities.copyWith(perDeviceTraffic: FeatureSupport.native);
     }
-
     return devices;
   }
 
-  Future<String?> _resolveMacFilterPath() async {
-    if (_activeMacFilterPath != null) return _activeMacFilterPath;
-    final candidates = [
-      endpoints['mac_filter'],
-      '/web/v1/setting/wifi/macfilter',
-      '/web/v1/setting/firewall/macfilterconfig',
-      '/cgi-bin/mac_filter.cgi',
-    ];
-    for (final path in candidates) {
-      try {
-        final res = await _request('GET', path, retryOnAuthFailure: false);
-        if (res.statusCode == 200 && _tryDecodeJson(res.data) != null) {
-          _activeMacFilterPath = path;
-          return path;
+  List<String> _extractMacsFromAny(dynamic raw) {
+    final result = <String>[];
+    if (raw is List) {
+      for (final e in raw) {
+        if (e is Map) {
+          final m = e.map((k, v) => MapEntry(k.toString(), v));
+          final mac = _strVal(m, ['MacAddress', 'MACAddress', 'Mac', 'mac', 'SrcMac']);
+          if (mac.isNotEmpty) result.add(Formatters.normalizeMac(mac));
+          // Check nested list inside Settings items
+          if (m['MacList'] is List) result.addAll(_extractMacsFromAny(m['MacList']));
+          if (m['Items'] is List) result.addAll(_extractMacsFromAny(m['Items']));
+        } else if (e != null) {
+          final s = Formatters.normalizeMac(e.toString());
+          if (RegExp(r'^[0-9A-F]{2}(:[0-9A-F]{2}){5}$').hasMatch(s)) {
+            result.add(s);
+          }
         }
-      } catch (_) {}
+      }
     }
-    return endpoints['mac_filter'];
+    return result;
   }
 
   @override
   Future<List<String>> fetchBlockedMacs() async {
-    try {
-      final path = await _resolveMacFilterPath();
-      if (path == null) return [];
-      final m = await _softGetMap(path);
-      final list = (m['Blacklist'] ??
-              m['MacList'] ??
-              m['blacklist'] ??
-              m['blocked_macs'] ??
-              m['Items'] ??
-              m['items'] ??
-              []) as List<dynamic>;
-      return list
-          .map((e) => e is Map
-              ? _strVal(e.map((k, v) => MapEntry(k.toString(), v)), ['MacAddress', 'mac', 'MAC'])
-              : e.toString())
-          .map(Formatters.normalizeMac)
-          .where((e) => e.isNotEmpty)
-          .toList();
-    } catch (_) {
-      return [];
-    }
+    final set = <String>{};
+    // 1) Firewall MAC filter: /web/v1/setting/firewall/macblackwhilefilter (`Items`)
+    final fw = await _softGetMap(endpoints['mac_filter']);
+    set.addAll(_extractMacsFromAny(fw['Items'] ?? fw['Blacklist'] ?? fw['items']));
+
+    // 2) Wi-Fi MAC filter: /web/v1/setting/wifi/macfilterconfig (`Settings`)
+    final wifiMf = await _softGetMap(endpoints['wifi_mac_filter']);
+    set.addAll(_extractMacsFromAny(wifiMf['Settings'] ?? wifiMf['Items']));
+    return set.toList();
   }
 
   @override
   Future<DriverActionResult> blockDevice(String mac, {String? deviceName}) async {
     final cleanMac = Formatters.normalizeMac(mac);
     try {
-      final path = await _resolveMacFilterPath() ?? endpoints['mac_filter'];
       if (_protocol == _GpProtocol.webV1) {
-        final current = await _softGetMap(path);
-        final listKey = current.containsKey('Blacklist')
-            ? 'Blacklist'
-            : (current.containsKey('MacList') ? 'MacList' : 'Items');
-        final existing = List<dynamic>.from((current[listKey] as List?) ?? []);
-        final alreadyThere = existing.any((e) =>
-            (e is Map
-                ? (e['MacAddress'] ?? e['mac'] ?? '').toString()
-                : e.toString())
-                .toUpperCase() ==
-            cleanMac);
-        if (!alreadyThere) {
+        // Check FwMacFilterMode first (never overwrite whitelist mode!)
+        final cfg = await _softGetMap(endpoints['fw_mac_config']);
+        final modeRaw = cfg['FwMacFilterMode'];
+        final modeStr = (modeRaw?.toString() ?? '').toLowerCase();
+        if (modeStr.contains('white')) {
+          return DriverActionResult.fail(
+            'فلتر MAC في وضع القائمة البيضاء (Whitelist). بدّله من صفحة الراوتر قبل الحظر.',
+            'MAC filter is in Whitelist mode. Switch mode on router page before blacklisting.',
+          );
+        }
+        if (cfg.isNotEmpty &&
+            (modeStr.isEmpty ||
+                modeStr == '0' ||
+                modeStr == 'disable' ||
+                modeStr == 'disabled' ||
+                modeStr == 'off')) {
+          await _request(
+            'POST',
+            endpoints['fw_mac_config'],
+            data: {
+              ...cfg,
+              'FwMacFilterMode': modeRaw is int ? 1 : 'blacklist',
+            },
+            contentType: 'application/json',
+          );
+        }
+
+        // Mutate /web/v1/setting/firewall/macblackwhilefilter
+        final current = await _softGetMap(endpoints['mac_filter']);
+        final existing = List<dynamic>.from((current['Items'] as List?) ?? []);
+        final exists = existing.any(
+          (e) => _extractMacsFromAny([e]).contains(cleanMac),
+        );
+        if (!exists) {
           existing.add({
             'MacAddress': cleanMac,
-            'mac': cleanMac,
             'Description': deviceName ?? '',
+            'Status': 'Enable',
             'Enable': 1,
           });
         }
-        final body = <String, dynamic>{
-          ...current,
-          'Enable': 1,
-          'FilterMode': current['FilterMode'] ?? 'blacklist',
-          listKey: existing,
-        };
         final res = await _request(
           'POST',
-          path,
-          data: body,
+          endpoints['mac_filter'],
+          data: {...current, 'Items': existing},
           contentType: 'application/json',
         );
-        if ((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 400) {
+        if (_isApiSuccess(res)) {
           return DriverActionResult.ok(
             'تم حظر الجهاز ($cleanMac) بنجاح',
             'Device ($cleanMac) blocked successfully',
           );
         }
+
+        // Fallback: Wi-Fi macfilterconfig
+        final wifiMf = await _softGetMap(endpoints['wifi_mac_filter']);
+        final wifiRes = await _request(
+          'POST',
+          endpoints['wifi_mac_filter'],
+          data: {
+            ...wifiMf,
+            'MacAddress': cleanMac,
+            'OperateType': 'add',
+          },
+          contentType: 'application/json',
+        );
+        if (_isApiSuccess(wifiRes)) {
+          return DriverActionResult.ok(
+            'تم حظر الجهاز ($cleanMac) عبر فلتر الواي فاي',
+            'Device ($cleanMac) blocked via Wi-Fi MAC filter',
+          );
+        }
+
         return DriverActionResult.fail(
-          'رفض الراوتر طلب الحظر (كود ${res.statusCode}). تحقق من مسار mac_filter.',
-          'Router rejected block request (HTTP ${res.statusCode}). Check mac_filter endpoint.',
+          'رفض الراوتر طلب الحظر: ${_extractApiError(res)}',
+          'Router rejected block request: ${_extractApiError(res)}',
         );
       }
 
       final res = await _request(
         'POST',
-        path,
+        endpoints['mac_filter'],
         data: FormData.fromMap({
           'action': 'add_blacklist',
           'mode': 'blacklist',
@@ -1393,16 +1470,9 @@ class GreenpacketD2Driver implements RouterDriver {
           'comment': ?deviceName,
         }),
       );
-      if ((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 400) {
-        return DriverActionResult.ok(
-          'تم حظر الجهاز ($cleanMac) بنجاح',
-          'Device ($cleanMac) blocked successfully',
-        );
-      }
-      return DriverActionResult.fail(
-        'رفض الراوتر طلب الحظر (كود ${res.statusCode}). تحقق من رابط mac_filter في فاحص API.',
-        'Router rejected block request (HTTP ${res.statusCode}). Verify mac_filter path in Endpoint Inspector.',
-      );
+      return _isApiSuccess(res)
+          ? DriverActionResult.ok('تم حظر الجهاز ($cleanMac)', 'Device ($cleanMac) blocked')
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
     } catch (e) {
       return DriverActionResult.fail('خطأ أثناء الحظر: $e', 'Block failed: $e');
     }
@@ -1412,56 +1482,36 @@ class GreenpacketD2Driver implements RouterDriver {
   Future<DriverActionResult> unblockDevice(String mac) async {
     final cleanMac = Formatters.normalizeMac(mac);
     try {
-      final path = await _resolveMacFilterPath() ?? endpoints['mac_filter'];
       if (_protocol == _GpProtocol.webV1) {
-        final current = await _softGetMap(path);
-        final listKey = current.containsKey('Blacklist')
-            ? 'Blacklist'
-            : (current.containsKey('MacList') ? 'MacList' : 'Items');
-        final existing = List<dynamic>.from((current[listKey] as List?) ?? []);
-        existing.removeWhere((e) =>
-            Formatters.normalizeMac(
-              e is Map
-                  ? (e['MacAddress'] ?? e['mac'] ?? '').toString()
-                  : e.toString(),
-            ) ==
-            cleanMac);
+        final current = await _softGetMap(endpoints['mac_filter']);
+        final existing = List<dynamic>.from((current['Items'] as List?) ?? []);
+        existing.removeWhere((e) => _extractMacsFromAny([e]).contains(cleanMac));
         final res = await _request(
           'POST',
-          path,
-          data: <String, dynamic>{...current, listKey: existing},
+          endpoints['mac_filter'],
+          data: {...current, 'Items': existing},
           contentType: 'application/json',
         );
-        if ((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 400) {
+        if (_isApiSuccess(res)) {
           return DriverActionResult.ok(
             'تم فك حظر الجهاز ($cleanMac)',
             'Device ($cleanMac) unblocked',
           );
         }
         return DriverActionResult.fail(
-          'تعذر فك الحظر (كود ${res.statusCode})',
-          'Failed to unblock (HTTP ${res.statusCode})',
+          'تعذر فك الحظر: ${_extractApiError(res)}',
+          'Failed to unblock: ${_extractApiError(res)}',
         );
       }
 
       final res = await _request(
         'POST',
-        path,
-        data: FormData.fromMap({
-          'action': 'del_blacklist',
-          'mac': cleanMac,
-        }),
+        endpoints['mac_filter'],
+        data: FormData.fromMap({'action': 'del_blacklist', 'mac': cleanMac}),
       );
-      if ((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 400) {
-        return DriverActionResult.ok(
-          'تم فك حظر الجهاز ($cleanMac)',
-          'Device ($cleanMac) unblocked',
-        );
-      }
-      return DriverActionResult.fail(
-        'تعذر فك الحظر (كود ${res.statusCode})',
-        'Failed to unblock (HTTP ${res.statusCode})',
-      );
+      return _isApiSuccess(res)
+          ? DriverActionResult.ok('تم فك حظر الجهاز ($cleanMac)', 'Device ($cleanMac) unblocked')
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -1489,7 +1539,7 @@ class GreenpacketD2Driver implements RouterDriver {
           data: _protocol == _GpProtocol.webV1 ? payload : FormData.fromMap(payload),
           contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
         );
-        if (res.statusCode == 200) {
+        if (_isApiSuccess(res)) {
           return DriverActionResult.ok(
             'تم تطبيق حد السرعة الحقيقي عبر QoS الراوتر',
             'Speed limit applied via native router QoS',
@@ -1529,200 +1579,213 @@ class GreenpacketD2Driver implements RouterDriver {
     );
   }
 
-  Future<String> _resolveWifiConfigPath() async {
-    if (_activeWifiConfigPath != null) return _activeWifiConfigPath!;
-    final candidates = [
-      endpoints['wifi_config'],
-      '/web/v1/setting/wifi/basic',
-      '/web/v1/dashboard/wirelessinfo',
-    ];
-    for (final path in candidates) {
-      try {
-        final res = await _request('GET', path, retryOnAuthFailure: false);
-        if (res.statusCode == 200 && _tryDecodeJson(res.data) != null) {
-          _activeWifiConfigPath = path;
-          return path;
-        }
-      } catch (_) {}
+  List<Map<String, dynamic>> _extractItemsList(dynamic container) {
+    if (container is List) {
+      return container
+          .whereType<Map>()
+          .map((e) => e.map((k, v) => MapEntry(k.toString(), v)))
+          .toList();
     }
-    return endpoints['wifi_config'];
+    if (container is Map) {
+      return [container.map((k, v) => MapEntry(k.toString(), v))];
+    }
+    return [];
   }
 
   @override
   Future<WifiConfig> fetchWifiConfig() async {
-    final dashWifi = await _softGetMap(endpoints['wifi_info']);
-    final path = await _resolveWifiConfigPath();
-    final cfg = path == endpoints['wifi_info'] ? dashWifi : await _softGetMap(path);
-    final m = {...dashWifi, ...cfg};
+    final apSetting = await _softGetMap(endpoints['wifi_config']);
+    final apSecurity = await _softGetMap(endpoints['wifi_security']);
+    final apPara = await _softGetMap(endpoints['wifi_para']);
+    final wps = await _softGetMap(endpoints['wifi_wps']);
+    final lanStatus = await _softGetMap(endpoints['wifi_lan_status']);
 
-    // Handle Greenpacket `Items` array (2.4G / 5G / Guest entries)
-    Map<String, dynamic> b24 = m;
-    Map<String, dynamic>? b5;
-    Map<String, dynamic>? guest;
-    if (m['Items'] is List) {
-      for (final item in (m['Items'] as List)) {
-        if (item is! Map) continue;
-        final im = item.map((k, v) => MapEntry(k.toString(), v));
-        final band = (im['Band'] ?? im['Frequency'] ?? im['Radio'] ?? '').toString().toUpperCase();
-        final isGuest = _boolVal(im, ['IsGuest', 'Guest']) ||
-            (im['SSID'] ?? im['Ssid'] ?? '').toString().toLowerCase().contains('guest');
-        if (isGuest) {
-          guest ??= im;
-        } else if (band.contains('5')) {
-          b5 ??= im;
-        } else if (b24 == m) {
-          b24 = im;
-        } else {
-          b5 ??= im;
+    final settingsList = _extractItemsList(apSetting['Settings']);
+    final secList = _extractItemsList(apSecurity['Items']);
+    final paraList = _extractItemsList(apPara['Items']);
+    final statusList = _extractItemsList(lanStatus['WifiApInfo']);
+
+    Map<String, dynamic> pickBand(List<Map<String, dynamic>> list, {required bool fiveG, bool guest = false}) {
+      for (final im in list) {
+        final band = (im['Band'] ?? im['Frequency'] ?? im['Radio'] ?? im['WifiType'] ?? '')
+            .toString()
+            .toUpperCase();
+        final ssid = (im['SSID'] ?? im['Ssid'] ?? '').toString().toLowerCase();
+        final isGuest = _boolVal(im, ['IsGuest', 'Guest']) || ssid.contains('guest');
+        if (guest && isGuest) return im;
+        if (!guest && !isGuest) {
+          if (fiveG && band.contains('5')) return im;
+          if (!fiveG && (band.contains('2') || band.isEmpty)) return im;
         }
       }
+      if (!guest && list.length >= 2) return fiveG ? list[1] : list[0];
+      if (!guest && !fiveG && list.isNotEmpty) return list[0];
+      return {};
     }
 
+    final s24 = {...pickBand(statusList, fiveG: false), ...pickBand(paraList, fiveG: false), ...pickBand(settingsList, fiveG: false)};
+    final sec24 = pickBand(secList, fiveG: false);
+    final s5 = {...pickBand(statusList, fiveG: true), ...pickBand(paraList, fiveG: true), ...pickBand(settingsList, fiveG: true)};
+    final sec5 = pickBand(secList, fiveG: true);
+    final sGuest = pickBand(settingsList, fiveG: false, guest: true);
+    final secGuest = pickBand(secList, fiveG: false, guest: true);
+
+    final has5 = s5.isNotEmpty || sec5.isNotEmpty || settingsList.length >= 2;
+
     return WifiConfig(
-      ssid24: _strVal(b24, ['SSID', 'Ssid', 'ssid', 'ssid_24g', 'wlan_ssid'], fallback: 'Vodafone_4G_Home'),
-      password24: _strVal(b24, ['Password', 'PreSharedKey', 'Key', 'password', 'psk_24g', 'wlan_key']),
-      hidden24: _boolVal(b24, ['HideSSID', 'Hidden', 'hidden', 'hide_ssid_24g']),
-      enabled24: _boolVal(b24, ['Enable', 'Enabled', 'enable_24g', 'wlan_enable'], fallback: true),
-      channel24: _strVal(b24, ['Channel', 'channel_24g', 'channel'], fallback: 'Auto'),
-      securityMode: _strVal(b24, ['AuthMode', 'Security', 'security', 'auth_mode'], fallback: 'WPA2-PSK'),
-      maxClients: _intVal(b24, ['MaxAssocNum', 'MaxClients', 'max_clients', 'max_sta'], fallback: 32),
-      wpsEnabled: _boolVal(b24, ['WpsEnable', 'wps_enable', 'wps']),
-      dualBandSupported: b5 != null || m.containsKey('ssid_5g') || m.containsKey('enable_5g'),
-      ssid5: b5 != null
-          ? _strVal(b5, ['SSID', 'Ssid', 'ssid', 'ssid_5g'])
-          : _strVal(m, ['ssid_5g']),
-      password5: b5 != null
-          ? _strVal(b5, ['Password', 'PreSharedKey', 'Key', 'password', 'psk_5g'])
-          : _strVal(m, ['psk_5g']),
-      hidden5: b5 != null
-          ? _boolVal(b5, ['HideSSID', 'Hidden', 'hidden'])
-          : _boolVal(m, ['hide_ssid_5g']),
-      enabled5: b5 != null
-          ? _boolVal(b5, ['Enable', 'Enabled'], fallback: true)
-          : _boolVal(m, ['enable_5g'], fallback: true),
-      channel5: b5 != null
-          ? _strVal(b5, ['Channel', 'channel'], fallback: 'Auto')
-          : _strVal(m, ['channel_5g'], fallback: 'Auto'),
-      guestEnabled: guest != null
-          ? _boolVal(guest, ['Enable', 'Enabled'])
-          : _boolVal(m, ['guest_enable']),
-      guestSsid: guest != null
-          ? _strVal(guest, ['SSID', 'Ssid'], fallback: 'Vodafone_Guest')
-          : _strVal(m, ['guest_ssid'], fallback: 'Vodafone_Guest'),
-      guestPassword: guest != null
-          ? _strVal(guest, ['Password', 'PreSharedKey', 'Key'])
-          : _strVal(m, ['guest_key']),
+      ssid24: _strVal(
+        {...sec24, ...s24},
+        ['SSID', 'Ssid', 'SsidName', 'ssid'],
+        fallback: 'Vodafone_Home_4G',
+      ),
+      password24: _strVal(
+        {...s24, ...sec24},
+        ['Password', 'PreSharedKey', 'WpaPsk', 'Key', 'password'],
+      ),
+      hidden24: _boolVal({...sec24, ...s24}, ['HideSSID', 'SsidBroadcastDisable', 'Hidden', 'hidden']),
+      enabled24: _boolVal({...sec24, ...s24}, ['Enable', 'Enabled', 'WifiEnable', 'Status'], fallback: true),
+      channel24: _strVal({...sec24, ...s24}, ['Channel', 'CurChannel'], fallback: 'Auto'),
+      securityMode: _strVal({...s24, ...sec24}, ['AuthMode', 'SecurityMode', 'Encryption', 'Security'], fallback: 'WPA2-PSK'),
+      maxClients: _intVal({...sec24, ...s24}, ['MaxAssocNum', 'MaxClients', 'MaxStaNum'], fallback: 32),
+      wpsEnabled: _boolVal(wps, ['WpsEnable', 'wps_enable', 'wps']),
+      dualBandSupported: has5,
+      ssid5: _strVal({...sec5, ...s5}, ['SSID', 'Ssid', 'SsidName', 'ssid']),
+      password5: _strVal({...s5, ...sec5}, ['Password', 'PreSharedKey', 'WpaPsk', 'Key', 'password']),
+      hidden5: _boolVal({...sec5, ...s5}, ['HideSSID', 'SsidBroadcastDisable', 'Hidden', 'hidden']),
+      enabled5: _boolVal({...sec5, ...s5}, ['Enable', 'Enabled', 'WifiEnable', 'Status'], fallback: true),
+      channel5: _strVal({...sec5, ...s5}, ['Channel', 'CurChannel'], fallback: 'Auto'),
+      guestEnabled: _boolVal({...secGuest, ...sGuest}, ['Enable', 'Enabled', 'Status']),
+      guestSsid: _strVal({...secGuest, ...sGuest}, ['SSID', 'Ssid', 'SsidName'], fallback: 'Vodafone_Guest'),
+      guestPassword: _strVal({...sGuest, ...secGuest}, ['Password', 'PreSharedKey', 'WpaPsk', 'Key']),
     );
   }
 
   @override
   Future<DriverActionResult> updateWifiConfig(WifiConfig config) async {
     try {
-      final path = await _resolveWifiConfigPath();
       if (_protocol == _GpProtocol.webV1) {
-        final current = await _softGetMap(path);
-        final body = Map<String, dynamic>.from(current);
-        if (body['Items'] is List) {
-          final items = (body['Items'] as List).map((e) {
-            if (e is! Map) return e;
-            final im = e.map((k, v) => MapEntry(k.toString(), v));
-            final band = (im['Band'] ?? im['Frequency'] ?? '').toString().toUpperCase();
-            final isGuest = _boolVal(im, ['IsGuest', 'Guest']);
-            if (isGuest) {
-              return {
-                ...im,
-                'Enable': config.guestEnabled ? 1 : 0,
-                'SSID': config.guestSsid,
-                'Password': config.guestPassword,
-              };
-            } else if (band.contains('5') && config.dualBandSupported) {
-              return {
-                ...im,
-                'Enable': config.enabled5 ? 1 : 0,
-                'SSID': config.ssid5,
-                'Password': config.password5,
-                'HideSSID': config.hidden5 ? 1 : 0,
-                'Channel': config.channel5,
-              };
-            } else {
-              return {
-                ...im,
-                'Enable': config.enabled24 ? 1 : 0,
-                'SSID': config.ssid24,
-                'Password': config.password24,
-                'HideSSID': config.hidden24 ? 1 : 0,
-                'Channel': config.channel24,
-                'MaxAssocNum': config.maxClients,
-                'WpsEnable': config.wpsEnabled ? 1 : 0,
-              };
-            }
-          }).toList();
-          body['Items'] = items;
-        } else {
-          body.addAll({
-            'SSID': config.ssid24,
-            'Password': config.password24,
-            'HideSSID': config.hidden24 ? 1 : 0,
-            'Enable': config.enabled24 ? 1 : 0,
-            'Channel': config.channel24,
-            'AuthMode': config.securityMode,
-            'MaxAssocNum': config.maxClients,
-            'WpsEnable': config.wpsEnabled ? 1 : 0,
-          });
-        }
-        final res = await _request(
-          'POST',
-          path,
-          data: body,
-          contentType: 'application/json',
-        );
-        if (res.statusCode == 200) {
-          return DriverActionResult.ok(
-            'تم حفظ إعدادات الواي فاي وتطبيقها على الراوتر',
-            'Wi-Fi settings saved and applied to router',
+        // 1) Update /web/v1/setting/wifi/wps
+        final wpsCur = await _softGetMap(endpoints['wifi_wps']);
+        if (wpsCur.isNotEmpty) {
+          await _request(
+            'POST',
+            endpoints['wifi_wps'],
+            data: {
+              ...wpsCur,
+              'WpsEnable': _encodeBoolLike(wpsCur['WpsEnable'], config.wpsEnabled),
+            },
+            contentType: 'application/json',
           );
         }
-        return DriverActionResult.fail(
-          'لم يستجب الراوتر لحفظ الواي فاي (كود ${res.statusCode})',
-          'Router rejected Wi-Fi update (HTTP ${res.statusCode})',
-        );
+
+        // 2) Helper to mutate band maps inside Settings / Items preserving types
+        void mutateEntry(Map<String, dynamic> im, int idx, {required bool is5, required bool isGuest}) {
+          if (im.containsKey('SSID')) {
+            im['SSID'] = isGuest ? config.guestSsid : (is5 ? config.ssid5 : config.ssid24);
+          } else if (im.containsKey('Ssid')) {
+            im['Ssid'] = isGuest ? config.guestSsid : (is5 ? config.ssid5 : config.ssid24);
+          }
+          for (final pk in ['Password', 'PreSharedKey', 'WpaPsk', 'Key']) {
+            if (im.containsKey(pk)) {
+              im[pk] = isGuest ? config.guestPassword : (is5 ? config.password5 : config.password24);
+            }
+          }
+          for (final hk in ['HideSSID', 'Hidden']) {
+            if (im.containsKey(hk) && !isGuest) {
+              im[hk] = _encodeBoolLike(im[hk], is5 ? config.hidden5 : config.hidden24);
+            }
+          }
+          for (final ek in ['Enable', 'Enabled', 'WifiEnable']) {
+            if (im.containsKey(ek)) {
+              im[ek] = _encodeBoolLike(im[ek], isGuest ? config.guestEnabled : (is5 ? config.enabled5 : config.enabled24));
+            }
+          }
+          if (im.containsKey('Channel') && !isGuest) {
+            im['Channel'] = is5 ? config.channel5 : config.channel24;
+          }
+          if (im.containsKey('MaxAssocNum') && !isGuest) {
+            im['MaxAssocNum'] = config.maxClients;
+          }
+          if (im.containsKey('AuthMode') && !isGuest) {
+            im['AuthMode'] = config.securityMode;
+          }
+          if (im.containsKey('editIndex')) im['editIndex'] = idx;
+          if (im.containsKey('OperateType')) im['OperateType'] = 'update';
+        }
+
+        bool anyOk = false;
+        String lastErr = '';
+
+        for (final entry in [
+          (endpoints['wifi_config'], 'Settings'),
+          (endpoints['wifi_security'], 'Items'),
+          (endpoints['wifi_para'], 'Items'),
+        ]) {
+          final cur = await _softGetMap(entry.$1);
+          if (cur.isEmpty) continue;
+          final payload = Map<String, dynamic>.from(cur);
+          final rawTarget = payload[entry.$2];
+          if (rawTarget is List) {
+            final mutated = <dynamic>[];
+            for (var i = 0; i < rawTarget.length; i++) {
+              final e = rawTarget[i];
+              if (e is Map) {
+                final im = e.map((k, v) => MapEntry(k.toString(), v));
+                final band = (im['Band'] ?? im['Frequency'] ?? im['Radio'] ?? '').toString().toUpperCase();
+                final isGuest = _boolVal(im, ['IsGuest', 'Guest']);
+                final is5 = !isGuest && (band.contains('5') || (i == 1 && !band.contains('2')));
+                mutateEntry(im, i, is5: is5, isGuest: isGuest);
+                mutated.add(im);
+              } else {
+                mutated.add(e);
+              }
+            }
+            payload[entry.$2] = mutated;
+          } else if (rawTarget is Map) {
+            final im = rawTarget.map((k, v) => MapEntry(k.toString(), v));
+            mutateEntry(im, 0, is5: false, isGuest: false);
+            payload[entry.$2] = im;
+          } else {
+            mutateEntry(payload, 0, is5: false, isGuest: false);
+          }
+
+          final res = await _request(
+            'POST',
+            entry.$1,
+            data: payload,
+            contentType: 'application/json',
+          );
+          if (_isApiSuccess(res)) {
+            anyOk = true;
+          } else {
+            lastErr = _extractApiError(res);
+          }
+        }
+
+        return anyOk
+            ? DriverActionResult.ok(
+                'تم حفظ إعدادات الواي فاي وتطبيقها على الراوتر',
+                'Wi-Fi settings saved and applied to router',
+              )
+            : DriverActionResult.fail(
+                'لم يقبل الراوتر تحديث الواي فاي: $lastErr',
+                'Router rejected Wi-Fi update: $lastErr',
+              );
       }
 
       final res = await _request(
         'POST',
-        path,
+        endpoints['wifi_config'],
         data: FormData.fromMap({
-          'action': 'save',
           'ssid_24g': config.ssid24,
           'psk_24g': config.password24,
           'hide_ssid_24g': config.hidden24 ? '1' : '0',
-          'enable_24g': config.enabled24 ? '1' : '0',
-          'channel_24g': config.channel24,
-          'security': config.securityMode,
-          'max_clients': config.maxClients.toString(),
           'wps_enable': config.wpsEnabled ? '1' : '0',
-          if (config.dualBandSupported) ...{
-            'ssid_5g': config.ssid5,
-            'psk_5g': config.password5,
-            'hide_ssid_5g': config.hidden5 ? '1' : '0',
-            'enable_5g': config.enabled5 ? '1' : '0',
-            'channel_5g': config.channel5,
-          },
-          'guest_enable': config.guestEnabled ? '1' : '0',
-          'guest_ssid': config.guestSsid,
-          'guest_key': config.guestPassword,
         }),
       );
-      if (res.statusCode == 200) {
-        return DriverActionResult.ok(
-          'تم حفظ إعدادات الواي فاي وتطبيقها على الراوتر',
-          'Wi-Fi settings saved and applied to router',
-        );
-      }
-      return DriverActionResult.fail(
-        'لم يستجب الراوتر لحفظ الواي فاي (كود ${res.statusCode})',
-        'Router rejected Wi-Fi update (HTTP ${res.statusCode})',
-      );
+      return _isApiSuccess(res)
+          ? DriverActionResult.ok('تم حفظ إعدادات الواي فاي', 'Wi-Fi settings saved')
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -1739,12 +1802,15 @@ class GreenpacketD2Driver implements RouterDriver {
             : FormData.fromMap({'mobile_data': enabled ? '1' : '0'}),
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
+      return _isApiSuccess(res)
           ? DriverActionResult.ok(
               enabled ? 'تم تشغيل بيانات الشريحة' : 'تم إيقاف بيانات الشريحة',
               enabled ? 'Mobile data enabled' : 'Mobile data disabled',
             )
-          : DriverActionResult.fail('فشل التعديل (${res.statusCode})', 'Update failed (${res.statusCode})');
+          : DriverActionResult.fail(
+              'فشل التعديل: ${_extractApiError(res)}',
+              'Update failed: ${_extractApiError(res)}',
+            );
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -1753,20 +1819,49 @@ class GreenpacketD2Driver implements RouterDriver {
   @override
   Future<DriverActionResult> setNetworkMode(String mode) async {
     try {
-      final gpMode = mode == '4G_ONLY'
+      String targetMode = mode == '4G_ONLY'
           ? 'LTE Only'
           : (mode == '3G_ONLY' ? 'WCDMA Only' : 'Auto');
+
+      if (_protocol == _GpProtocol.webV1) {
+        final prefs = await _softGetMap(endpoints['preferred_modes']);
+        final items = prefs['Items'];
+        if (items is List) {
+          for (final item in items) {
+            final s = item is Map
+                ? (item['Name'] ?? item['Value'] ?? item['Mode'] ?? '').toString()
+                : item.toString();
+            final u = s.toUpperCase();
+            if (mode == '4G_ONLY' && (u.contains('LTE ONLY') || u.contains('4G ONLY'))) {
+              targetMode = s;
+              break;
+            }
+            if (mode == '3G_ONLY' && (u.contains('WCDMA ONLY') || u.contains('3G ONLY'))) {
+              targetMode = s;
+              break;
+            }
+            if (mode == 'AUTO' && u.contains('AUTO')) {
+              targetMode = s;
+              break;
+            }
+          }
+        }
+      }
+
       final res = await _request(
         'POST',
         endpoints['network_mode'],
         data: _protocol == _GpProtocol.webV1
-            ? {'PreferredMode': gpMode, 'NetworkSearchMode': 'Auto'}
+            ? {'PreferredMode': targetMode, 'NetworkSearchMode': 'Auto'}
             : FormData.fromMap({'network_mode': mode}),
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
-          ? DriverActionResult.ok('تم تحديث وضع الشبكة إلى $gpMode', 'Network mode set to $gpMode')
-          : DriverActionResult.fail('فشل تغيير وضع الشبكة', 'Failed to change network mode');
+      return _isApiSuccess(res)
+          ? DriverActionResult.ok('تم تحديث وضع الشبكة إلى $targetMode', 'Network mode set to $targetMode')
+          : DriverActionResult.fail(
+              'فشل تغيير وضع الشبكة: ${_extractApiError(res)}',
+              'Failed to change network mode: ${_extractApiError(res)}',
+            );
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -1799,7 +1894,7 @@ class GreenpacketD2Driver implements RouterDriver {
             : FormData.fromMap({'bands': bands.join(',')}),
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
+      return _isApiSuccess(res)
           ? DriverActionResult.ok('تم تطبيق تثبيت الترددات', 'LTE band lock updated')
           : DriverActionResult.fail(
               'السوفتوير يتطلب تفعيل Telnet لتثبيت الترددات على D2-220G1',
@@ -1817,25 +1912,41 @@ class GreenpacketD2Driver implements RouterDriver {
     required String protocol,
   }) async {
     try {
+      final cur = await _softGetMap(endpoints['apn_config']);
+      Object data;
+      if (_protocol == _GpProtocol.webV1) {
+        if (cur['Items'] is List && (cur['Items'] as List).isNotEmpty) {
+          final items = List<dynamic>.from(cur['Items'] as List);
+          if (items[0] is Map) {
+            final first = (items[0] as Map).map((k, v) => MapEntry(k.toString(), v));
+            first['ApnName'] = apnName;
+            first['Username'] = username;
+            first['IpType'] = protocol;
+            first['editIndex'] = 0;
+            first['OperateType'] = 'update';
+            items[0] = first;
+          }
+          data = {...cur, 'Items': items};
+        } else {
+          data = {'ApnName': apnName, 'Username': username, 'IpType': protocol};
+        }
+      } else {
+        data = FormData.fromMap({
+          'apn': apnName,
+          'apn_user': username,
+          'apn_proto': protocol,
+        });
+      }
+
       final res = await _request(
         'POST',
         endpoints['apn_config'],
-        data: _protocol == _GpProtocol.webV1
-            ? {
-                'ApnName': apnName,
-                'Username': username,
-                'IpType': protocol,
-              }
-            : FormData.fromMap({
-                'apn': apnName,
-                'apn_user': username,
-                'apn_proto': protocol,
-              }),
+        data: data,
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
+      return _isApiSuccess(res)
           ? DriverActionResult.ok('تم تحديث إعدادات APN بنجاح', 'APN updated successfully')
-          : DriverActionResult.fail('تعذر تحديث APN', 'Failed to update APN');
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -1843,26 +1954,39 @@ class GreenpacketD2Driver implements RouterDriver {
 
   @override
   Future<List<SmsMessage>> fetchSmsInbox() async {
+    final messages = <SmsMessage>[];
     try {
-      final m = await _softGetMap(endpoints['sms_list']);
-      final raw = (m['Items'] ?? m['messages'] ?? m['sms_list'] ?? m['items'] ?? []) as List<dynamic>;
-      return raw.whereType<Map>().map((item) {
-        final map = item.map((k, v) => MapEntry(k.toString(), v));
-        return SmsMessage(
-          id: _strVal(map, ['Index', 'Id', 'id', 'index'],
-              fallback: DateTime.now().millisecondsSinceEpoch.toString()),
-          sender: _strVal(map, ['PhoneNumber', 'Sender', 'sender', 'number', 'from'],
-              fallback: 'Vodafone'),
-          body: _strVal(map, ['Content', 'Message', 'content', 'body', 'text']),
-          timestamp: DateTime.tryParse(_strVal(map, ['Time', 'Date', 'date', 'timestamp'])) ??
-              DateTime.now(),
-          isUnread: _strVal(map, ['ReadState', 'Status', 'unread', 'status']) == '0' ||
-              _strVal(map, ['unread', 'status']).toLowerCase() == 'unread',
-        );
-      }).toList();
-    } catch (_) {
-      return [];
-    }
+      final info = await _softGetMap(endpoints['sms_info']);
+      final total = _intVal(info, ['TotalMsgNum'], fallback: 10).clamp(0, 30);
+      final pages = total == 0 ? 1 : ((total + 9) ~/ 10).clamp(1, 3);
+
+      for (var p = 0; p < pages; p++) {
+        final startPos = p * 10;
+        final m = await _softGetMap('/web/v1/sms/inbox?StartPos=$startPos&ReadNum=10');
+        final raw = (m['ItemList'] ?? m['Items'] ?? m['messages'] ?? []) as List<dynamic>;
+        if (raw.isEmpty) break;
+        for (final item in raw.whereType<Map>()) {
+          final map = item.map((k, v) => MapEntry(k.toString(), v));
+          messages.add(
+            SmsMessage(
+              id: _strVal(map, ['Index', 'Id', 'id', 'index'],
+                  fallback: '${DateTime.now().millisecondsSinceEpoch}_$startPos'),
+              sender: _strVal(map, ['PhoneNumber', 'Sender', 'sender', 'number', 'from'],
+                  fallback: 'Vodafone'),
+              body: _strVal(map, ['Content', 'Message', 'content', 'body', 'text']),
+              timestamp: DateTime.tryParse(
+                    _strVal(map, ['Time', 'ReceiveTime', 'Date', 'date', 'timestamp']),
+                  ) ??
+                  DateTime.now(),
+              isUnread: _strVal(map, ['ReadState', 'Status', 'unread', 'status']) == '0' ||
+                  _strVal(map, ['unread', 'status']).toLowerCase() == 'unread',
+            ),
+          );
+        }
+        if (raw.length < 10) break;
+      }
+    } catch (_) {}
+    return messages;
   }
 
   @override
@@ -1876,9 +2000,9 @@ class GreenpacketD2Driver implements RouterDriver {
             : FormData.fromMap({'action': 'delete', 'id': id}),
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
+      return _isApiSuccess(res)
           ? DriverActionResult.ok('تم حذف الرسالة', 'SMS deleted')
-          : DriverActionResult.fail('فشل حذف الرسالة', 'Failed to delete SMS');
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -1895,9 +2019,9 @@ class GreenpacketD2Driver implements RouterDriver {
             : FormData.fromMap({'action': 'send', 'number': to, 'content': body}),
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
+      return _isApiSuccess(res)
           ? DriverActionResult.ok('تم إرسال الرسالة من الشريحة', 'SMS sent via router SIM')
-          : DriverActionResult.fail('فشل إرسال الرسالة', 'Failed to send SMS');
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -1906,25 +2030,36 @@ class GreenpacketD2Driver implements RouterDriver {
   @override
   Future<DriverActionResult> updateDns(String primary, String secondary) async {
     try {
+      final current = _protocol == _GpProtocol.webV1
+          ? await _softGetMap(endpoints['dns_config'])
+          : <String, dynamic>{};
+      final data = _protocol == _GpProtocol.webV1
+          ? {
+              ...current,
+              'DnsMode': 'Manual',
+              'PrimaryDns': primary,
+              'SecondaryDns': secondary,
+            }
+          : FormData.fromMap({
+              'dns_mode': 'manual',
+              'dns1': primary,
+              'dns2': secondary,
+            });
       final res = await _request(
         'POST',
         endpoints['dns_config'],
-        data: _protocol == _GpProtocol.webV1
-            ? {
-                'DnsMode': 'Manual',
-                'PrimaryDns': primary,
-                'SecondaryDns': secondary,
-              }
-            : FormData.fromMap({
-                'dns_mode': 'manual',
-                'dns1': primary,
-                'dns2': secondary,
-              }),
+        data: data,
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
-          ? DriverActionResult.ok('تم تحديث DNS إلى $primary / $secondary', 'DNS updated to $primary / $secondary')
-          : DriverActionResult.fail('تعذر تحديث DNS', 'Failed to update DNS');
+      return _isApiSuccess(res)
+          ? DriverActionResult.ok(
+              'تم تحديث DNS إلى $primary / $secondary',
+              'DNS updated to $primary / $secondary',
+            )
+          : DriverActionResult.fail(
+              'تعذر تحديث DNS: ${_extractApiError(res)}',
+              'Failed to update DNS: ${_extractApiError(res)}',
+            );
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -1955,9 +2090,9 @@ class GreenpacketD2Driver implements RouterDriver {
             : FormData.fromMap({'action': 'add', ...lease.toJson()}),
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
+      return _isApiSuccess(res)
           ? DriverActionResult.ok('تم تثبيت الـ IP للجهاز', 'Static DHCP lease saved')
-          : DriverActionResult.fail('فشل حفظ التثبيت', 'Failed to save lease');
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -1974,9 +2109,9 @@ class GreenpacketD2Driver implements RouterDriver {
             : FormData.fromMap({'action': 'delete', 'mac': mac}),
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
+      return _isApiSuccess(res)
           ? DriverActionResult.ok('تم حذف حجز الـ IP', 'Static lease deleted')
-          : DriverActionResult.fail('فشل الحذف', 'Delete failed');
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -1986,11 +2121,19 @@ class GreenpacketD2Driver implements RouterDriver {
   Future<List<PortForwardRule>> fetchPortForwardRules() async {
     try {
       final m = await _softGetMap(endpoints['port_forward']);
-      final raw = (m['Items'] ?? m['rules'] ?? m['items'] ?? []) as List<dynamic>;
-      return raw
-          .whereType<Map>()
-          .map((e) => PortForwardRule.fromJson(e.map((k, v) => MapEntry(k.toString(), v))))
-          .toList();
+      final raw = (m['PortForwardings'] ?? m['Items'] ?? m['rules'] ?? []) as List<dynamic>;
+      return raw.whereType<Map>().map((e) {
+        final r = e.map((k, v) => MapEntry(k.toString(), v));
+        return PortForwardRule(
+          id: _strVal(r, ['id', 'Id', 'Name'], fallback: DateTime.now().millisecondsSinceEpoch.toString()),
+          name: _strVal(r, ['name', 'Name', 'Description'], fallback: 'Rule'),
+          internalIp: _strVal(r, ['internalIp', 'InternalIp', 'LocalIp'], fallback: '192.168.0.100'),
+          externalPort: _intVal(r, ['externalPort', 'ExternalPort', 'ExtPort'], fallback: 80),
+          internalPort: _intVal(r, ['internalPort', 'InternalPort', 'LocalPort'], fallback: 80),
+          protocol: _strVal(r, ['protocol', 'Protocol'], fallback: 'TCP/UDP'),
+          enabled: _boolVal(r, ['enabled', 'Enable', 'Status'], fallback: true),
+        );
+      }).toList();
     } catch (_) {
       return [];
     }
@@ -1999,17 +2142,22 @@ class GreenpacketD2Driver implements RouterDriver {
   @override
   Future<DriverActionResult> savePortForwardRule(PortForwardRule rule) async {
     try {
+      final current = _protocol == _GpProtocol.webV1
+          ? await _softGetMap(endpoints['port_forward'])
+          : <String, dynamic>{};
+      final existing = List<dynamic>.from((current['PortForwardings'] as List?) ?? []);
+      existing.add(rule.toJson());
       final res = await _request(
         'POST',
         endpoints['port_forward'],
         data: _protocol == _GpProtocol.webV1
-            ? {'action': 'add', ...rule.toJson()}
+            ? {...current, 'PortForwardings': existing}
             : FormData.fromMap({'action': 'add', ...rule.toJson()}),
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
+      return _isApiSuccess(res)
           ? DriverActionResult.ok('تمت إضافة قاعدة فتح المنفذ', 'Port forwarding rule added')
-          : DriverActionResult.fail('فشل حفظ القاعدة', 'Failed to save rule');
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -2018,17 +2166,24 @@ class GreenpacketD2Driver implements RouterDriver {
   @override
   Future<DriverActionResult> deletePortForwardRule(String id) async {
     try {
+      final current = _protocol == _GpProtocol.webV1
+          ? await _softGetMap(endpoints['port_forward'])
+          : <String, dynamic>{};
+      final existing = List<dynamic>.from((current['PortForwardings'] as List?) ?? []);
+      existing.removeWhere(
+        (e) => e is Map && (e['id']?.toString() == id || e['Name']?.toString() == id),
+      );
       final res = await _request(
         'POST',
         endpoints['port_forward'],
         data: _protocol == _GpProtocol.webV1
-            ? {'action': 'delete', 'id': id}
+            ? {...current, 'PortForwardings': existing}
             : FormData.fromMap({'action': 'delete', 'id': id}),
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
+      return _isApiSuccess(res)
           ? DriverActionResult.ok('تم حذف القاعدة', 'Rule deleted')
-          : DriverActionResult.fail('فشل الحذف', 'Delete failed');
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -2037,20 +2192,137 @@ class GreenpacketD2Driver implements RouterDriver {
   @override
   Future<DriverActionResult> setUpnpEnabled(bool enabled) async {
     try {
+      final current = _protocol == _GpProtocol.webV1
+          ? await _softGetMap(endpoints['upnp'])
+          : <String, dynamic>{};
       final res = await _request(
         'POST',
         endpoints['upnp'],
         data: _protocol == _GpProtocol.webV1
-            ? {'UPnPEnable': enabled ? 'Enable' : 'Disable', 'Enable': enabled ? 1 : 0}
+            ? {
+                ...current,
+                'UPnPServiceEnable': _encodeBoolLike(current['UPnPServiceEnable'], enabled),
+              }
             : FormData.fromMap({'enable': enabled ? '1' : '0'}),
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      return res.statusCode == 200
+      return _isApiSuccess(res)
           ? DriverActionResult.ok(
               enabled ? 'تم تفعيل UPnP' : 'تم تعطيل UPnP',
               enabled ? 'UPnP enabled' : 'UPnP disabled',
             )
-          : DriverActionResult.fail('فشل التعديل', 'Failed to update UPnP');
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
+    } catch (e) {
+      return DriverActionResult.fail('خطأ: $e', 'Error: $e');
+    }
+  }
+
+  @override
+  Future<bool?> fetchRouterLedEnabled() async {
+    final m = await _softGetMap(endpoints['led_status']);
+    if (!m.containsKey('LedEnable')) return null;
+    return _boolVal(m, ['LedEnable']);
+  }
+
+  @override
+  Future<DriverActionResult> setRouterLedEnabled(bool enabled) async {
+    try {
+      final current = await _softGetMap(endpoints['led_status']);
+      final res = await _request(
+        'POST',
+        endpoints['led_status'],
+        data: {
+          ...current,
+          'LedEnable': _encodeBoolLike(current['LedEnable'], enabled),
+        },
+        contentType: 'application/json',
+      );
+      return _isApiSuccess(res)
+          ? DriverActionResult.ok(
+              enabled ? 'تم تشغيل لمبات الراوتر' : 'تم إطفاء لمبات الراوتر',
+              enabled ? 'Router LEDs turned on' : 'Router LEDs turned off',
+            )
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
+    } catch (e) {
+      return DriverActionResult.fail('خطأ: $e', 'Error: $e');
+    }
+  }
+
+  @override
+  Future<DriverActionResult> clearTrafficStats() async {
+    try {
+      var res = await _request('DELETE', endpoints['clear_traffic']);
+      if (!_isApiSuccess(res)) {
+        res = await _request(
+          'POST',
+          endpoints['clear_traffic'],
+          data: const <String, dynamic>{},
+          contentType: 'application/json',
+        );
+      }
+      if (_isApiSuccess(res)) {
+        _prevCurRxBytes = 0;
+        _prevCurTxBytes = 0;
+        return DriverActionResult.ok(
+          'تم تصفير عداد استهلاك الراوتر بنجاح',
+          'Router traffic counters cleared',
+        );
+      }
+      return DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
+    } catch (e) {
+      return DriverActionResult.fail('خطأ: $e', 'Error: $e');
+    }
+  }
+
+  @override
+  Future<DriverActionResult> syncRouterQuotaPlan({
+    required double totalGb,
+    required int clearDay,
+  }) async {
+    try {
+      final current = await _softGetMap(endpoints['traffic_plan']);
+      if (current.isEmpty) {
+        return DriverActionResult.ok('تم الحفظ محلياً', 'Saved locally');
+      }
+      final res = await _request(
+        'POST',
+        endpoints['traffic_plan'],
+        data: {
+          ...current,
+          'DataManagement': _encodeBoolLike(current['DataManagement'], true),
+          'ClearDate': clearDay.clamp(1, 31),
+          'DataPlan': totalGb.round(),
+          'DataPlanUnit': current['DataPlanUnit'] ?? 'GB',
+        },
+        contentType: 'application/json',
+      );
+      return _isApiSuccess(res)
+          ? DriverActionResult.ok('تمت مزامنة الباقة مع الراوتر', 'Quota synced with router')
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
+    } catch (e) {
+      return DriverActionResult.fail('خطأ: $e', 'Error: $e');
+    }
+  }
+
+  @override
+  Future<DriverActionResult> syncScheduledReboot({required bool enabled}) async {
+    try {
+      final current = await _softGetMap(endpoints['scheduled_reboot']);
+      if (current.isEmpty) {
+        return DriverActionResult.ok('تم الحفظ محلياً', 'Saved locally');
+      }
+      final res = await _request(
+        'POST',
+        endpoints['scheduled_reboot'],
+        data: {
+          ...current,
+          'Status': _encodeBoolLike(current['Status'], enabled),
+        },
+        contentType: 'application/json',
+      );
+      return _isApiSuccess(res)
+          ? DriverActionResult.ok('تم تحديث جدولة إعادة التشغيل بالراوتر', 'Scheduled reboot synced')
+          : DriverActionResult.fail(_extractApiError(res), _extractApiError(res));
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -2067,13 +2339,15 @@ class GreenpacketD2Driver implements RouterDriver {
             : FormData.fromMap({'action': 'reboot'}),
         contentType: _protocol == _GpProtocol.webV1 ? 'application/json' : null,
       );
-      if (res.statusCode == 200) {
-        return DriverActionResult.ok(
-          'جاري إعادة تشغيل الراوتر (يستغرق 45-90 ثانية)...',
-          'Router is rebooting (takes 45-90 seconds)...',
-        );
-      }
-      return DriverActionResult.fail('تعذر إرسال أمر إعادة التشغيل', 'Reboot request failed');
+      return _isApiSuccess(res)
+          ? DriverActionResult.ok(
+              'جاري إعادة تشغيل الراوتر (يستغرق 45-90 ثانية)...',
+              'Router is rebooting (takes 45-90 seconds)...',
+            )
+          : DriverActionResult.fail(
+              'تعذر إرسال أمر إعادة التشغيل: ${_extractApiError(res)}',
+              'Reboot request failed: ${_extractApiError(res)}',
+            );
     } catch (e) {
       return DriverActionResult.fail('خطأ: $e', 'Error: $e');
     }
@@ -2099,14 +2373,13 @@ class GreenpacketD2Driver implements RouterDriver {
         );
         sw.stop();
         final body = res.data?.toString() ?? '';
-        final code = res.statusCode ?? 0;
         final entry = EndpointLogEntry(
           timestamp: DateTime.now(),
           method: 'PROBE',
-          path: '$_activeBaseUrl$path',
-          statusCode: code,
+          path: fullUrl,
+          statusCode: res.statusCode ?? 0,
           durationMs: sw.elapsedMilliseconds,
-          success: code >= 200 && code < 400,
+          success: _isApiSuccess(res),
           snippet: body.length > 180 ? '${body.substring(0, 180)}...' : body,
         );
         results.add(entry);
@@ -2116,7 +2389,7 @@ class GreenpacketD2Driver implements RouterDriver {
         final entry = EndpointLogEntry(
           timestamp: DateTime.now(),
           method: 'PROBE',
-          path: '$_activeBaseUrl$path',
+          path: fullUrl,
           statusCode: null,
           durationMs: sw.elapsedMilliseconds,
           success: false,

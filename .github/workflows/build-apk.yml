@@ -50,9 +50,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete v1.1.0 --yes || true
-          git tag -f v1.1.0
-          git push -f origin v1.1.0
-          gh release create v1.1.0 RouterPulse-D2.apk \
-            --title "RouterPulse D2 v1.1.0 (Vodafone D2-220G1)" \
-            --notes "إصدار v1.1.0: دعم HTTPS التلقائي لـ 192.168.0.1، بروتوكول Greenpacket /web/v1/ REST API، معالجة تعارض الجلسات (Force Login)، إصلاح صفحة الراوتر المدمجة مع لاقط API مباشر، وفحص المسارات قبل تسجيل الدخول."
+          gh release delete v1.2.0 --yes || true
+          git tag -f v1.2.0
+          git push -f origin v1.2.0
+          gh release create v1.2.0 RouterPulse-D2.apk \
+            --title "RouterPulse D2 v1.2.0 (Vodafone D2-220G1)" \
+            --notes "إصدار v1.2.0: ربط كامل ومطابق لمسارات وبيانات راوتر Vodafone D2-220G1 الحقيقية (/web/v1/...) بما يشمل إشارة 4G LTE، استهلاك البيانات الحقيقي (RX/TX)، الرسائل المصفّحة، DNS و UPnP، ميزة الدخول المباشر للتطبيق من جلسة WebView بضغطة واحدة، مفتاح إضاءة لمبات الراوتر (LEDs)، وزر تصفير عداد الراوتر لبداية دورة جديدة."

@@ -246,6 +246,176 @@ void main() {
     });
   });
 
+  group('GreenpacketD2Driver v1.2.0 exact D2-220G1 schemas', () {
+    test('parses live deviceinfo, waninfo, gettraffic, dns, upnp, and sms count', () async {
+      String? seenAuthHeader;
+      final adapter = _MockAdapter((opts) async {
+        seenAuthHeader ??= opts.headers['Authorization']?.toString();
+        switch (opts.uri.path) {
+          case '/web/v1/setting/deviceinfo':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'ProductModel': 'D2-220G1',
+                'SoftwareVersion': 'GP-V2.1.4',
+                'SerialNumber': 'SN12345',
+                'IMEI': '860000000000001',
+                'IpAddress': '192.168.0.1',
+                'RunningTime': '1days 0hours 0mins',
+              },
+            });
+          case '/web/v1/dashboard/waninfo':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'IpAddress': '197.52.10.20',
+                'ConnectionUptimeSec': 7200,
+                'DnsServer': '163.121.128.134,163.121.128.135',
+              },
+            });
+          case '/web/v1/setting/network/wan/gettraffic':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'MonthlyRecvDataUsage': '10.5GB',
+                'MonthlyTreanDataUsage': '2.5GB',
+                'CurrentRecvVolume': '10MB',
+                'CurrentTreanVolume': '2MB',
+              },
+            });
+          case '/web/v1/dashboard/wirelessinfo':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'SimCardStatus': 'Ready',
+                'DataChannelStatus': 'Connected',
+              },
+            });
+          case '/web/v1/setting/network/lan/lansetting/dns/configinfo':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'DnsMode': 'Manual',
+                'PrimaryDns': '1.1.1.1',
+                'SecondaryDns': '1.0.0.1',
+              },
+            });
+          case '/web/v1/setting/firewall/upnpsetting':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {'UPnPServiceEnable': 'Enable'},
+            });
+          case '/web/v1/sms/inboxInfo':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {'TotalMsgNum': 12, 'UnreadMsgNum': 1},
+            });
+          case '/web/v1/dashboard/internetinfo':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'Status': 'Connected',
+                'Operator': 'Vodafone EG',
+                'WorkMode': 'LTE',
+                'Band': '3',
+                'CellId': '111',
+                'ECellId': '123456',
+                'RSRP': '-88',
+                'RSRQ': '-9',
+                'SINR': '14',
+              },
+            });
+          case '/web/v1/dashboard/radio/cainfo':
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {'Items': []}});
+          case '/web/v1/setting/system/ledtimingstatus':
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {'LedEnable': 'Enable'},
+            });
+          case '/web/v1/sms/inbox':
+            final start = int.tryParse(opts.uri.queryParameters['StartPos'] ?? '0') ?? 0;
+            final count = start == 0 ? 10 : 2;
+            return _jsonResponse({
+              'code': 200,
+              'msg': 'ok',
+              'data': {
+                'ItemNum': count,
+                'ItemList': List.generate(
+                  count,
+                  (i) => {
+                    'Index': start + i + 1,
+                    'From': 'Vodafone',
+                    'Content': 'Message ${start + i + 1}',
+                    'Date': '2026-12-25 04:00:00',
+                    'ReadFlag': i == 0 && start == 0 ? 0 : 1,
+                  },
+                ),
+              },
+            });
+          default:
+            return _jsonResponse({'code': 200, 'msg': 'ok', 'data': {}});
+        }
+      });
+
+      final dio = Dio(BaseOptions(validateStatus: (s) => s != null && s < 600))
+        ..httpClientAdapter = adapter;
+
+      final drv = GreenpacketD2Driver(
+        profile: const RouterProfile(
+          id: 'live1',
+          name: 'D2',
+          host: '192.168.0.1',
+          useHttps: true,
+          username: 'Vodafone',
+        ),
+        dio: dio,
+      );
+      drv.adoptAuthenticatedSession(
+        baseUrl: 'https://192.168.0.1',
+        authToken: 'webview-session-token',
+      );
+      expect(drv.isAuthenticated, isTrue);
+
+      final status = await drv.fetchStatus();
+      expect(seenAuthHeader, 'webview-session-token');
+      expect(status.modelName, 'D2-220G1');
+      expect(status.gatewayIp, '192.168.0.1');
+      expect(status.wanIp, '197.52.10.20');
+      expect(status.uptime, const Duration(seconds: 7200));
+      expect(status.totalRxBytes, closeTo(10.5 * 1024 * 1024 * 1024, 1024));
+      expect(status.totalTxBytes, closeTo(2.5 * 1024 * 1024 * 1024, 1024));
+      expect(status.primaryDns, '1.1.1.1');
+      expect(status.secondaryDns, '1.0.0.1');
+      expect(status.upnpEnabled, isTrue);
+      expect(status.unreadSmsCount, 1);
+
+      final lte = await drv.fetchLteSignal();
+      expect(lte.rsrp, -88);
+      expect(lte.rsrq, -9);
+      expect(lte.sinr, 14);
+      expect(lte.currentBand, 'B3');
+      expect(lte.cellId, '123456');
+      expect(status.operatorName, 'Vodafone EG');
+      expect(lte.networkMode, isNotEmpty);
+
+      final sms = await drv.fetchSmsInbox();
+      expect(sms.length, 12);
+      expect(adapter.requestedPaths.where((p) => p == 'GET /web/v1/sms/inbox').length, 2);
+
+      final led = await drv.fetchRouterLedEnabled();
+      expect(led, isTrue);
+    });
+  });
+
   group('QuotaConfig flexible billing cycle math', () {
     test('automatically computes active cycle, remaining GB, daily budget, and alerts', () {
       final config = QuotaConfig(

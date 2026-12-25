@@ -260,6 +260,29 @@ class ToolsScreen extends StatelessWidget {
               const Divider(),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
+                secondary: const Icon(Icons.lightbulb_outline_rounded, color: AppTheme.warningAmber),
+                title: Text(
+                  ar ? 'إضاءة لمبات الراوتر (Router LEDs)' : 'Router LEDs',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(
+                  ar
+                      ? 'تشغيل أو إطفاء مؤشرات الإضاءة الأمامية للراوتر'
+                      : 'Toggle front-panel indicator LEDs on the router',
+                ),
+                value: ctrl.routerLedEnabled ?? true,
+                onChanged: (v) async {
+                  final res = await ctrl.toggleRouterLed(v);
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text(ar ? res.messageAr : res.messageEn)),
+                    );
+                  }
+                },
+              ),
+              const Divider(),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
                 secondary: const Icon(Icons.schedule_rounded, color: AppTheme.vodafoneCrimson),
                 title: Text(s.autoRebootSchedule, style: const TextStyle(fontWeight: FontWeight.w700)),
                 subtitle: Text(
